@@ -22,6 +22,7 @@ celery_app.conf.update(
     enable_utc=True,
     # Keep task results for 24 h
     result_expires=86400,
+    task_track_started=True,
     # Retry failed tasks up to 3 times with exponential backoff
     task_acks_late=True,
     task_reject_on_worker_lost=True,

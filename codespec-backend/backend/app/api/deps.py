@@ -23,11 +23,13 @@ from app.core.impact.service import ImpactService
 from app.core.retrieval.cache import RedisContextCache
 from app.core.retrieval.graph import Neo4jGraphRetriever
 from app.core.retrieval.service import HybridRetrievalService
+from app.core.task_history import TaskHistoryRepository
 from app.core.vectors.indexer import SemanticIndexer
 from app.core.vectors.store import QdrantVectorStore
 
 # Reuse singletons per process (thread-safe, stateless)
 _graph_builder = GraphBuilder()
+_task_history_repository = TaskHistoryRepository()
 
 _local_embedding = BGEM3EmbeddingProvider()
 _tei_provider = (
@@ -67,6 +69,11 @@ def get_neo4j_session() -> Generator[Session, None, None]:
 def get_graph_builder() -> GraphBuilder:
     """FastAPI dependency: returns the shared GraphBuilder singleton."""
     return _graph_builder
+
+
+def get_task_history_repository() -> TaskHistoryRepository:
+    """FastAPI dependency: returns the shared Neo4j TaskHistoryRepository singleton."""
+    return _task_history_repository
 
 
 def get_impact_service() -> ImpactService:

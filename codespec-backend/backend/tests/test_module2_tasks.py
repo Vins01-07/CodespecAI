@@ -57,6 +57,10 @@ def test_celery_routes_indexing_to_dedicated_queue():
     assert celery_app.conf.task_routes["codespec.index_repository"]["queue"] == "embeddings"
 
 
+def test_celery_tracks_started_tasks():
+    assert celery_app.conf.task_track_started is True
+
+
 def test_only_transient_index_errors_are_retried():
     network_error = httpx.ConnectError("qdrant unavailable")
     wrapped_network_error = VectorStoreError("qdrant unavailable")
@@ -98,3 +102,99 @@ def test_repository_lock_releases_and_reports_contention():
     with pytest.raises(RepositoryLockBusy):
         with RedisRepositoryLock(FakeRedis(acquired=False))("opaque-repo"):
             pass
+
+
+def test_task_status_reports_pending_started_success_and_failure(monkeypatch):
+    def _run_sync(coro):
+        try:
+            coro.send(None)
+        except StopIteration as exc:
+            return exc.value
+        raise AssertionError('Expected coroutine to complete synchronously')
+    from app.api.routes import repos as repos_routes
+
+    seen_calls = []
+
+    class FakeAsyncResult:
+        def __init__(self, task_id, app=None):
+            seen_calls.append((task_id, app))
+            self.task_id = task_id
+            state = states[task_id]
+            self.status = state["status"]
+            self.result = state["result"]
+            self._successful = state["status"] == "SUCCESS"
+            self._failed = state["status"] == "FAILURE"
+
+        def successful(self):
+            return self._successful
+
+        def failed(self):
+            return self._failed
+
+    states = {
+        "pending-id": {"status": "PENDING", "result": None},
+        "started-id": {"status": "STARTED", "result": {"pid": 123, "hostname": "worker"}},
+        "retry-id": {"status": "RETRY", "result": ConnectionError("transient")},
+        "success-index-id": {
+            "status": "SUCCESS",
+            "result": {"repository_id": "abc", "files_indexed": 10, "status": "complete"},
+        },
+        "success-ingest-id": {
+            "status": "SUCCESS",
+            "result": {"repo_url": "https://github.com/org/repo", "semantic_index_task_id": "idx-1"},
+        },
+        "failure-id": {"status": "FAILURE", "result": RuntimeError("TEI unreachable")},
+        "empty-failure-id": {"status": "FAILURE", "result": RuntimeError()},
+    }
+
+    from app.core.task_history import TaskHistoryRepository
+
+    class EmptySession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def run(self, query, **params):
+            return type("R", (), {"single": lambda self: None})()
+
+    empty_history = TaskHistoryRepository(session_factory=lambda: EmptySession())
+    monkeypatch.setattr(repos_routes, "AsyncResult", FakeAsyncResult)
+
+    pending = _run_sync(repos_routes.get_task_status("pending-id", history_repo=empty_history))
+    assert pending.status == "PENDING"
+    assert pending.result is None
+    assert pending.error is None
+
+    started = _run_sync(repos_routes.get_task_status("started-id", history_repo=empty_history))
+    assert started.status == "STARTED"
+    assert started.result is None
+    assert started.error is None
+
+    retrying = _run_sync(repos_routes.get_task_status("retry-id", history_repo=empty_history))
+    assert retrying.status == "RETRY"
+    assert retrying.result is None
+    assert retrying.error is None
+
+    success_idx = _run_sync(repos_routes.get_task_status("success-index-id", history_repo=empty_history))
+    assert success_idx.status == "SUCCESS"
+    assert success_idx.result == {"repository_id": "abc", "files_indexed": 10, "status": "complete"}
+    assert success_idx.error is None
+
+    success_ingest = _run_sync(repos_routes.get_task_status("success-ingest-id", history_repo=empty_history))
+    assert success_ingest.status == "SUCCESS"
+    assert success_ingest.result["semantic_index_task_id"] == "idx-1"
+    assert success_ingest.error is None
+
+    failed = _run_sync(repos_routes.get_task_status("failure-id", history_repo=empty_history))
+    assert failed.status == "FAILURE"
+    assert failed.result is None
+    assert failed.error == "TEI unreachable"
+
+    empty_failed = _run_sync(repos_routes.get_task_status("empty-failure-id", history_repo=empty_history))
+    assert empty_failed.status == "FAILURE"
+    assert empty_failed.result is None
+    assert empty_failed.error == "RuntimeError"
+
+    assert all(app is celery_app for _, app in seen_calls)

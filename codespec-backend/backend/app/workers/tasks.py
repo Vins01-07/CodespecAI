@@ -1,4 +1,3 @@
-
 """
 Celery tasks for asynchronous repository ingestion.
 
@@ -15,8 +14,10 @@ Both tasks share the _run_pipeline() helper which:
 from __future__ import annotations
 
 import logging
+import time
 from pathlib import Path
 
+from celery.exceptions import MaxRetriesExceededError
 import httpx
 from redis import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -41,6 +42,7 @@ from app.core.embeddings.service import (
 
 from app.core.indexing.service import RepositoryIndexingService
 from app.core.indexing.lock import RedisRepositoryLock, RepositoryLockBusy
+from app.core.task_history import TaskHistoryRepository
 
 from app.core.vectors.indexer import SemanticIndexer
 from app.core.vectors.store import QdrantVectorStore
@@ -74,6 +76,49 @@ def _is_retryable_index_error(error: Exception) -> bool:
 _scanner = RepoScanner()
 _registry = ParserRegistry()
 _builder = GraphBuilder()
+_task_history = TaskHistoryRepository()
+
+
+def _task_error_message(exc: Exception) -> str:
+    return str(exc) or type(exc).__name__
+
+
+def _record_retry_or_failure(
+    task,
+    exc: Exception,
+    *,
+    repo_url: str | None,
+    retryable: bool,
+) -> None:
+    """Persist retry or terminal failure metadata before delegating to Celery."""
+    task_id = getattr(task.request, "id", None)
+    retry_count = int(getattr(task.request, "retries", 0) or 0)
+    error_message = _task_error_message(exc)
+    max_retries = int(getattr(task, "max_retries", 0) or 0)
+
+    if retryable and retry_count < max_retries:
+        if task_id:
+            _task_history.record_retry(
+                task_id,
+                error_message,
+                retry_count=retry_count + 1,
+                task_name=task.name,
+                repo_url=repo_url,
+            )
+        try:
+            raise task.retry(exc=exc) from exc
+        except MaxRetriesExceededError:
+            pass
+
+    if task_id:
+        _task_history.record_failure(
+            task_id,
+            error_message,
+            task_name=task.name,
+            repo_url=repo_url,
+            retry_count=retry_count,
+        )
+    raise exc
 
 
 def _build_embedding_provider() -> DualModeEmbeddingProvider:
@@ -121,6 +166,7 @@ def _run_pipeline(
     repo_url: str,
     repo_name: str,
     branch: str = "main",
+    task_id: str | None = None,
 ) -> dict:
     """Scan → parse → graph-build for a directory already on disk."""
 
@@ -134,6 +180,13 @@ def _run_pipeline(
         raise ValueError(
             f"No supported source files found in repository '{repo_name}' "
             f"(branch '{branch}'). Ingestion cannot proceed."
+        )
+
+    if task_id:
+        _task_history.record_progress(
+            task_id,
+            repo_url=repo_url,
+            files_scanned=len(file_paths),
         )
 
     logger.info("Parsing source files...")
@@ -155,6 +208,15 @@ def _run_pipeline(
             f"(branch '{branch}'). Ingestion cannot proceed."
         )
 
+    if task_id:
+        _task_history.record_progress(
+            task_id,
+            repo_url=repo_url,
+            files_scanned=len(file_paths),
+            files_indexed=len(summaries),
+            failed_files=max(0, len(file_paths) - len(summaries)),
+        )
+
     logger.info("Building Neo4j graph...")
 
     stats = _builder.ingest_full_repo(
@@ -173,6 +235,12 @@ def _run_pipeline(
             str(repo_dir),
             repo_url,
         ).id
+        if semantic_index_task_id:
+            _task_history.record_submitted(
+                semantic_index_task_id,
+                index_repository_task.name,
+                repo_url=repo_url,
+            )
 
         logger.info(
             "Semantic indexing task queued: %s",
@@ -211,6 +279,15 @@ def ingest_git_repo(self, repo_url: str, branch: str = "main") -> dict:
     """
     Clone or update a Git repository and execute the ingestion pipeline.
     """
+    task_id = getattr(self.request, "id", None)
+    retry_count = int(getattr(self.request, "retries", 0) or 0)
+    if task_id:
+        _task_history.record_started(
+            task_id,
+            self.name,
+            repo_url=repo_url,
+            retry_count=retry_count,
+        )
 
     try:
         fetcher = GitFetcher(
@@ -228,18 +305,35 @@ def ingest_git_repo(self, repo_url: str, branch: str = "main") -> dict:
             .removesuffix(".git")
         )
 
-        return _run_pipeline(
+        result = _run_pipeline(
             repo_dir=repo_dir,
             repo_url=repo_url,
             repo_name=repo_name,
             branch=branch,
+            task_id=task_id,
         )
+        if task_id:
+            _task_history.record_success(
+                task_id,
+                result,
+                task_name=self.name,
+                repo_url=repo_url,
+            )
+        return result
 
     except ValueError as exc:
         logger.error(
             "ingest_git_repo rejected: %s",
             exc,
         )
+        if task_id:
+            _task_history.record_failure(
+                task_id,
+                _task_error_message(exc),
+                task_name=self.name,
+                repo_url=repo_url,
+                retry_count=retry_count,
+            )
         raise
 
     except Exception as exc:
@@ -248,7 +342,7 @@ def ingest_git_repo(self, repo_url: str, branch: str = "main") -> dict:
             exc,
             exc_info=True,
         )
-        raise self.retry(exc=exc) from exc
+        _record_retry_or_failure(self, exc, repo_url=repo_url, retryable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +359,16 @@ def ingest_zip_repo(self, zip_path: str, repo_name: str) -> dict:
     """
     Extract an uploaded ZIP archive and execute the ingestion pipeline.
     """
+    task_id = getattr(self.request, "id", None)
+    retry_count = int(getattr(self.request, "retries", 0) or 0)
+    repo_url: str | None = f"zip://{repo_name}"
+    if task_id:
+        _task_history.record_started(
+            task_id,
+            self.name,
+            repo_url=repo_url,
+            retry_count=retry_count,
+        )
 
     try:
         zip_file = Path(zip_path)
@@ -282,18 +386,35 @@ def ingest_zip_repo(self, zip_path: str, repo_name: str) -> dict:
         # Remove the temporary ZIP after successful extraction.
         zip_file.unlink(missing_ok=True)
 
-        return _run_pipeline(
+        result = _run_pipeline(
             repo_dir=repo_dir,
             repo_url=repo_url,
             repo_name=repo_name,
             branch="local",
+            task_id=task_id,
         )
+        if task_id:
+            _task_history.record_success(
+                task_id,
+                result,
+                task_name=self.name,
+                repo_url=repo_url,
+            )
+        return result
 
     except ValueError as exc:
         logger.error(
             "ingest_zip_repo rejected: %s",
             exc,
         )
+        if task_id:
+            _task_history.record_failure(
+                task_id,
+                _task_error_message(exc),
+                task_name=self.name,
+                repo_url=repo_url,
+                retry_count=retry_count,
+            )
         raise
 
     except Exception as exc:
@@ -302,7 +423,7 @@ def ingest_zip_repo(self, zip_path: str, repo_name: str) -> dict:
             exc,
             exc_info=True,
         )
-        raise self.retry(exc=exc) from exc
+        _record_retry_or_failure(self, exc, repo_url=repo_url, retryable=True)
 
 
 # ---------------------------------------------------------------------------
@@ -328,6 +449,15 @@ def index_repository_task(
       - dual: TEI first, local BGE-M3 fallback
       - local: local BGE-M3 only
     """
+    task_id = getattr(self.request, "id", None)
+    retry_count = int(getattr(self.request, "retries", 0) or 0)
+    if task_id:
+        _task_history.record_started(
+            task_id,
+            self.name,
+            repo_url=repo_url,
+            retry_count=retry_count,
+        )
 
     try:
         logger.info(
@@ -384,11 +514,40 @@ def index_repository_task(
             ),
         )
 
+        last_progress_at = 0.0
+
+        def _on_progress(progress: dict[str, int]) -> None:
+            nonlocal last_progress_at
+            if not task_id:
+                return
+            now = time.monotonic()
+            total = progress.get("files_scanned", 0)
+            done = progress.get("files_indexed", 0) + progress.get("failed_files", 0)
+            if done == 0 or done >= total or (now - last_progress_at) >= 1.0:
+                last_progress_at = now
+                _task_history.record_progress(
+                    task_id,
+                    repo_url=repo_url,
+                    files_scanned=progress.get("files_scanned"),
+                    files_indexed=progress.get("files_indexed"),
+                    chunks_indexed=progress.get("chunks_indexed"),
+                    failed_files=progress.get("failed_files"),
+                )
+
         # 6. Execute semantic indexing
         result = service.index_repository(
             Path(repo_dir),
             repo_url,
+            progress_callback=_on_progress if task_id else None,
         )
+
+        if task_id:
+            _task_history.record_success(
+                task_id,
+                result,
+                task_name=self.name,
+                repo_url=repo_url,
+            )
 
         logger.info(
             "Semantic indexing completed successfully for %s",
@@ -404,8 +563,9 @@ def index_repository_task(
             exc,
             exc_info=True,
         )
-
-        if _is_retryable_index_error(exc):
-            raise self.retry(exc=exc) from exc
-
-        raise
+        _record_retry_or_failure(
+            self,
+            exc,
+            repo_url=repo_url,
+            retryable=_is_retryable_index_error(exc),
+        )
