@@ -50,6 +50,8 @@ class Settings(BaseSettings):
     INDEX_LOCK_WAIT_SECONDS: int = Field(default=30, ge=1, le=300)
 
     NEO4J_QUERY_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0)
+    TASK_STALE_TIMEOUT_SECONDS: int = Field(default=600, ge=30)
+    TASK_PENDING_TIMEOUT_SECONDS: int = Field(default=1800, ge=60)
     REDIS_CACHE_ENABLED: bool = True
     REDIS_CACHE_TTL_SECONDS: int = Field(default=3600, ge=1)
 

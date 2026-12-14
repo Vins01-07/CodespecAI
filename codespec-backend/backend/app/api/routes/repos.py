@@ -3,7 +3,7 @@ Repository ingestion routes.
 
 POST /repos/ingest/git   — dispatch git ingestion Celery task
 POST /repos/ingest/zip   — upload + dispatch zip ingestion Celery task
-GET  /repos/task/{id}    — poll Celery task status
+GET  /repos/task/{id}    — poll durable + live Celery task status
 GET  /repos/             — list all ingested repositories
 """
 from __future__ import annotations
@@ -11,23 +11,43 @@ from __future__ import annotations
 import shutil
 import uuid
 from pathlib import Path
+from typing import Any
 
 from celery.result import AsyncResult
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 
-from app.api.deps import get_graph_builder
+from app.api.deps import get_graph_builder, get_task_history_repository
 from app.config import settings
 from app.core.graph.builder import GraphBuilder
 from app.core.indexing.workspace import resolve_repository_workspace
+from app.core.task_history import TaskHistoryRepository, TaskStatusUnavailable
 from app.models.repository import (
     IngestTaskResponse,
     RepoIndexRequest,
     RepoIngestRequest,
     TaskStatusResponse,
 )
+from app.workers.celery_app import celery_app
 from app.workers.tasks import index_repository_task, ingest_git_repo, ingest_zip_repo
 
 router = APIRouter(prefix="/repos", tags=["repositories"])
+
+
+def _read_redis_task_state(task_id: str) -> dict[str, Any]:
+    """Read live task state from Celery's Redis result backend."""
+    result = AsyncResult(task_id, app=celery_app)
+    task_status = result.status
+    state: dict[str, Any] = {"status": task_status}
+    if result.successful():
+        state["result"] = result.result
+    elif result.failed():
+        error_value = result.result
+        state["error"] = (
+            (str(error_value) or type(error_value).__name__)
+            if error_value is not None
+            else "Task failed"
+        )
+    return state
 
 
 @router.post(
@@ -39,6 +59,7 @@ router = APIRouter(prefix="/repos", tags=["repositories"])
 async def index_repository(
     body: RepoIndexRequest,
     builder: GraphBuilder = Depends(get_graph_builder),
+    history_repo: TaskHistoryRepository = Depends(get_task_history_repository),
 ) -> IngestTaskResponse:
     try:
         known_repository = any(
@@ -71,6 +92,11 @@ async def index_repository(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Indexing task queue is unavailable",
         ) from exc
+    history_repo.record_submitted(
+        task.id,
+        "codespec.index_repository",
+        repo_url=body.repo_url,
+    )
     return IngestTaskResponse(task_id=task.id, status="PENDING")
 
 
@@ -82,6 +108,7 @@ async def index_repository(
 )
 async def ingest_git(
     body: RepoIngestRequest,
+    history_repo: TaskHistoryRepository = Depends(get_task_history_repository),
 ) -> IngestTaskResponse:
     """
     Dispatch an asynchronous Celery task to clone and parse a git repository.
@@ -89,6 +116,11 @@ async def ingest_git(
     Returns the task ID immediately. Poll `/repos/task/{task_id}` for status.
     """
     task = ingest_git_repo.delay(body.repo_url, body.branch or "main")
+    history_repo.record_submitted(
+        task.id,
+        "codespec.ingest_git_repo",
+        repo_url=body.repo_url,
+    )
     return IngestTaskResponse(task_id=task.id, status="PENDING")
 
 
@@ -101,6 +133,7 @@ async def ingest_git(
 async def ingest_zip(
     repo_name: str,
     file: UploadFile = File(..., description="ZIP archive of the repository"),
+    history_repo: TaskHistoryRepository = Depends(get_task_history_repository),
 ) -> IngestTaskResponse:
     """
     Upload a ZIP archive and dispatch an async Celery task to parse it.
@@ -120,6 +153,11 @@ async def ingest_zip(
         await file.close()
 
     task = ingest_zip_repo.delay(str(zip_path), repo_name)
+    history_repo.record_submitted(
+        task.id,
+        "codespec.ingest_zip_repo",
+        repo_url=f"zip://{repo_name}",
+    )
     return IngestTaskResponse(task_id=task.id, status="PENDING")
 
 
@@ -128,22 +166,23 @@ async def ingest_zip(
     response_model=TaskStatusResponse,
     summary="Poll ingestion task status",
 )
-async def get_task_status(task_id: str) -> TaskStatusResponse:
+async def get_task_status(
+    task_id: str,
+    history_repo: TaskHistoryRepository = Depends(get_task_history_repository),
+) -> TaskStatusResponse:
     """
-    Poll the status of a Celery ingestion task.
+    Poll the status of a Celery ingestion or indexing task.
 
-    Possible statuses: PENDING, STARTED, SUCCESS, FAILURE, RETRY.
-    The `result` field is populated once the task reaches SUCCESS.
+    Checks durable Neo4j task history first and reconciles with live Redis
+    Celery state so task history remains queryable after Redis expiration.
     """
-    result = AsyncResult(task_id)
-    response = TaskStatusResponse(task_id=task_id, status=result.status)
-
-    if result.successful():
-        response.result = result.result
-    elif result.failed():
-        response.error = str(result.result)
-
-    return response
+    try:
+        return history_repo.resolve_status(task_id, _read_redis_task_state)
+    except TaskStatusUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Task status storage and Celery backend are temporarily unavailable",
+        ) from exc
 
 
 @router.get(

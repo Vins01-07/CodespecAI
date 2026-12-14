@@ -1,8 +1,14 @@
 from fastapi.testclient import TestClient
 
-from app.api.deps import get_graph_builder, get_hybrid_retrieval_service, get_impact_service
+from app.api.deps import (
+    get_graph_builder,
+    get_hybrid_retrieval_service,
+    get_impact_service,
+    get_task_history_repository,
+)
 from app.api.routes import repos as repos_routes
 from app.core.impact.service import EntityNotFoundError
+from app.core.task_history import TaskHistoryRepository
 from app.main import app
 from app.models.impact import (
     ImpactAnalysisResponse,
@@ -35,6 +41,21 @@ class FakeRetrievalService:
             graph_evidence=[],
             truncated=False,
         )
+
+
+class EmptyNeo4jSession:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
+
+    def run(self, query, **params):
+        class EmptyResult:
+            def single(self):
+                return None
+
+        return EmptyResult()
 
 
 def test_impact_endpoint_returns_structured_results_and_not_found():
@@ -85,6 +106,9 @@ def test_reindex_endpoint_requires_known_repo_and_schedules_task(monkeypatch, tm
         id = "index-task-id"
 
     app.dependency_overrides[get_graph_builder] = lambda: FakeBuilder()
+    app.dependency_overrides[get_task_history_repository] = lambda: TaskHistoryRepository(
+        session_factory=lambda: EmptyNeo4jSession()
+    )
     monkeypatch.setattr(
         "app.api.routes.repos.resolve_repository_workspace",
         lambda repo_url, workspace: tmp_path,
@@ -105,3 +129,59 @@ def test_reindex_endpoint_requires_known_repo_and_schedules_task(monkeypatch, tm
     assert accepted.status_code == 202
     assert accepted.json()["task_id"] == "index-task-id"
     assert missing.status_code == 404
+
+
+def test_task_status_endpoint_returns_pending_started_success_and_failure(monkeypatch):
+    from app.workers.celery_app import celery_app
+
+    states = {
+        "task-pending": ("PENDING", None),
+        "task-started": ("STARTED", {"pid": 42, "hostname": "embedding-worker"}),
+        "task-success": ("SUCCESS", {"files_indexed": 5, "chunks_indexed": 20, "status": "complete"}),
+        "task-failure": ("FAILURE", ValueError("Repository workspace was not found")),
+    }
+
+    class FakeAsyncResult:
+        def __init__(self, task_id, app=None):
+            assert app is celery_app
+            self.status, self.result = states[task_id]
+
+        def successful(self):
+            return self.status == "SUCCESS"
+
+        def failed(self):
+            return self.status == "FAILURE"
+
+    app.dependency_overrides[get_task_history_repository] = lambda: TaskHistoryRepository(
+        session_factory=lambda: EmptyNeo4jSession()
+    )
+    monkeypatch.setattr(repos_routes, "AsyncResult", FakeAsyncResult)
+    client = TestClient(app)
+    try:
+        pending = client.get("/api/v1/repos/task/task-pending")
+        started = client.get("/api/v1/repos/task/task-started")
+        success = client.get("/api/v1/repos/task/task-success")
+        failure = client.get("/api/v1/repos/task/task-failure")
+    finally:
+        client.close()
+        app.dependency_overrides.clear()
+
+    assert pending.status_code == 200
+    assert pending.json()["status"] == "PENDING"
+    assert pending.json()["result"] is None
+    assert pending.json()["error"] is None
+
+    assert started.status_code == 200
+    assert started.json()["status"] == "STARTED"
+    assert started.json()["result"] is None
+    assert started.json()["error"] is None
+
+    assert success.status_code == 200
+    assert success.json()["status"] == "SUCCESS"
+    assert success.json()["result"] == {"files_indexed": 5, "chunks_indexed": 20, "status": "complete"}
+    assert success.json()["error"] is None
+
+    assert failure.status_code == 200
+    assert failure.json()["status"] == "FAILURE"
+    assert failure.json()["result"] is None
+    assert failure.json()["error"] == "Repository workspace was not found"

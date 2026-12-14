@@ -24,8 +24,19 @@ class IngestTaskResponse(BaseModel):
 
 
 class TaskStatusResponse(BaseModel):
-    """Polling response for an async ingestion task."""
+    """Polling response for an async ingestion or indexing task."""
     task_id: str
     status: str  # PENDING | STARTED | SUCCESS | FAILURE | RETRY
     result: Optional[dict[str, Any]] = None
     error: Optional[str] = None
+    task_name: Optional[str] = None
+    repo_url: Optional[str] = None
+    files_scanned: Optional[int] = None
+    files_indexed: Optional[int] = None
+    chunks_indexed: Optional[int] = None
+    failed_files: Optional[int] = None
+    retry_count: Optional[int] = None
+    created_at: Optional[str] = None
+    started_at: Optional[str] = None
+    updated_at: Optional[str] = None
+    completed_at: Optional[str] = None

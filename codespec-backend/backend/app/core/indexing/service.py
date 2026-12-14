@@ -38,16 +38,27 @@ class RepositoryIndexingService:
         self.max_file_bytes = max_file_bytes
         self.repository_lock = repository_lock or (lambda _: nullcontext())
 
-    def index_repository(self, repository_root: Path, repo_url: str) -> dict[str, Any]:
+    def index_repository(
+        self,
+        repository_root: Path,
+        repo_url: str,
+        progress_callback: Callable[[dict[str, int]], None] | None = None,
+    ) -> dict[str, Any]:
         root = repository_root.resolve(strict=True)
         if not root.is_dir():
             raise FileNotFoundError("Repository workspace was not found")
         repository_key = repository_id(repo_url)
         with self.repository_lock(repository_key):
-            return self._index_repository_locked(root, repo_url, repository_key)
+            return self._index_repository_locked(
+                root, repo_url, repository_key, progress_callback=progress_callback
+            )
 
     def _index_repository_locked(
-        self, root: Path, repo_url: str, repository_key: str
+        self,
+        root: Path,
+        repo_url: str,
+        repository_key: str,
+        progress_callback: Callable[[dict[str, int]], None] | None = None,
     ) -> dict[str, Any]:
         paths = self._discover_files(root)
         indexed_paths: set[str] = set()
@@ -60,6 +71,15 @@ class RepositoryIndexingService:
             len(paths),
             repository_key,
         )
+        if progress_callback is not None:
+            progress_callback(
+                {
+                    "files_scanned": len(paths),
+                    "files_indexed": 0,
+                    "chunks_indexed": 0,
+                    "failed_files": 0,
+                }
+            )
 
         for path in paths:
             relative_path = path.relative_to(root).as_posix()
@@ -94,6 +114,16 @@ class RepositoryIndexingService:
             except Exception as exc:
                 logger.error("Failed to index file '%s' (%s): %s", relative_path, type(exc).__name__, exc, exc_info=True)
                 failed_files += 1
+            finally:
+                if progress_callback is not None:
+                    progress_callback(
+                        {
+                            "files_scanned": len(paths),
+                            "files_indexed": files_indexed,
+                            "chunks_indexed": chunks_indexed,
+                            "failed_files": failed_files,
+                        }
+                    )
 
         if failed_files == 0:
             self.vector_store.delete_missing_files(repository_key, indexed_paths)
