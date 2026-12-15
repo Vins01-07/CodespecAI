@@ -9,6 +9,7 @@ from typing import Any
 import redis
 
 from app.config import settings
+from app.core.retrieval.filtering import filter_readme_evidence
 from app.models.retrieval import HybridRetrievalResponse
 
 logger = logging.getLogger(__name__)
@@ -16,6 +17,8 @@ logger = logging.getLogger(__name__)
 
 class RedisContextCache:
     """Caches assembled hybrid retrieval responses in Redis with SHA-256 hashed keys."""
+
+    KEY_VERSION = "v2"
 
     def __init__(
         self,
@@ -51,9 +54,9 @@ class RedisContextCache:
         normalized_query = " ".join(query.strip().lower().split())
         raw_key = f"{repo_id}:{normalized_query}:{top_k}:{graph_depth}:{max_context_chars}"
         digest = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
-        return f"codespec:context:{repo_id}:{digest}"
+        return f"codespec:context:{repo_id}:{RedisContextCache.KEY_VERSION}:{digest}"
 
-    def get(self, key: str) -> HybridRetrievalResponse | None:
+    def get(self, key: str, query: str | None = None) -> HybridRetrievalResponse | None:
         """Retrieve warm context response from Redis. Returns None on miss or Redis outage."""
         if not self.enabled or self.client is None:
             return None
@@ -61,7 +64,8 @@ class RedisContextCache:
             cached_json = self.client.get(key)
             if not cached_json:
                 return None
-            return HybridRetrievalResponse.model_validate_json(cached_json)
+            response = HybridRetrievalResponse.model_validate_json(cached_json)
+            return filter_readme_evidence(response, query) if query is not None else response
         except Exception as exc:
             logger.warning("Redis context cache read failed (%s)", type(exc).__name__)
             return None

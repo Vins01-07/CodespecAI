@@ -145,7 +145,7 @@ def test_redis_context_cache_sub_250ms_roundtrip():
     cache = RedisContextCache(enabled=True, client=fake_redis, ttl_seconds=300)
 
     key = cache.generate_key("repo-xyz", "where is auth?", top_k=5, graph_depth=1, max_context_chars=5000)
-    assert key.startswith("codespec:context:repo-xyz:")
+    assert key.startswith("codespec:context:repo-xyz:v2:")
 
     # Initial get: miss
     assert cache.get(key) is None

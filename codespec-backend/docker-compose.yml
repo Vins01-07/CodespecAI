@@ -4,10 +4,13 @@ version: "3.9"
 # CodeSpec AI — Full Stack
 #
 # Services:
-#   neo4j         — graph database (bolt :7687, browser :7474)
-#   redis         — Celery broker + result backend
-#   backend       — FastAPI + Uvicorn (hot-reload in dev)
-#   celery-worker — Celery worker (same image, different CMD)
+#   neo4j            — graph database (bolt :7687, browser :7474)
+#   redis            — Celery broker + result backend
+#   qdrant           — semantic vector store
+#   tei              — Hugging Face Text Embeddings Inference (BAAI/bge-m3)
+#   backend          — FastAPI + Uvicorn (hot-reload in dev)
+#   celery-worker    — Celery worker (ingestion queue)
+#   embedding-worker — Celery worker (embeddings queue)
 # ---------------------------------------------------------------------------
 
 services:
@@ -60,7 +63,6 @@ services:
       timeout: 5s
       retries: 10
 
- 
   # ─── Hugging Face Text Embeddings Inference (TEI) ────────────────────────
   tei:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.9
@@ -114,6 +116,15 @@ services:
       EMBEDDING_CACHE_DIR: /models
       TEI_ENDPOINT: http://tei:80
       EMBEDDING_PROVIDER: tei
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
+      OLLAMA_TIMEOUT: ${OLLAMA_TIMEOUT:-120}
+      OLLAMA_TEMPERATURE: ${OLLAMA_TEMPERATURE:-0.2}
+      OLLAMA_NUM_PREDICT: ${OLLAMA_NUM_PREDICT:-1024}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-4096}
+      OLLAMA_MAX_CONCURRENCY: ${OLLAMA_MAX_CONCURRENCY:-1}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - ./backend/app:/app/app          # hot-reload: mount source
       - repo_workspace:/app/workspace/repos
@@ -206,5 +217,3 @@ volumes:
   repo_workspace:
   qdrant_data:
   embedding_model_cache:
-
-

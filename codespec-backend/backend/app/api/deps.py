@@ -20,6 +20,7 @@ from app.core.embeddings.service import (
 from app.core.graph.builder import GraphBuilder
 from app.core.graph.neo4j_client import get_session
 from app.core.impact.service import ImpactService
+from app.core.llm.ollama import OllamaChatProvider
 from app.core.retrieval.cache import RedisContextCache
 from app.core.retrieval.graph import Neo4jGraphRetriever
 from app.core.retrieval.service import HybridRetrievalService
@@ -49,6 +50,15 @@ _context_cache = RedisContextCache(
     redis_url=settings.REDIS_URL,
     enabled=settings.REDIS_CACHE_ENABLED,
     ttl_seconds=settings.REDIS_CACHE_TTL_SECONDS,
+)
+_ollama_provider = OllamaChatProvider(
+    base_url=settings.OLLAMA_BASE_URL,
+    model=settings.OLLAMA_MODEL,
+    timeout=settings.OLLAMA_TIMEOUT,
+    temperature=settings.OLLAMA_TEMPERATURE,
+    num_ctx=settings.OLLAMA_NUM_CTX,
+    num_predict=settings.OLLAMA_NUM_PREDICT,
+    max_concurrency=settings.OLLAMA_MAX_CONCURRENCY,
 )
 
 _hybrid_retrieval_service = HybridRetrievalService(
@@ -95,6 +105,10 @@ def get_hybrid_retrieval_service() -> HybridRetrievalService:
 
 def get_context_cache() -> RedisContextCache:
     return _context_cache
+
+
+def get_ollama_provider() -> OllamaChatProvider:
+    return _ollama_provider
 
 
 def get_semantic_indexer() -> SemanticIndexer:

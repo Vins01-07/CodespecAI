@@ -316,6 +316,29 @@ class QdrantVectorStore:
         for stale_path in self.list_repository_files(repository_key) - current_file_paths:
             self.delete_file(repository_key, stale_path)
 
+    def has_repository_chunks(self, repository_key: str) -> bool:
+        if not repository_key or not str(repository_key).strip():
+            raise ValueError("Repository filter is required for vector check")
+        models = self._models()
+        repository_filter = models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="repository_id", match=models.MatchValue(value=repository_key)
+                )
+            ]
+        )
+        try:
+            points, _ = self.client.scroll(
+                collection_name=self.collection_name,
+                scroll_filter=repository_filter,
+                limit=1,
+                with_payload=False,
+                with_vectors=False,
+            )
+            return len(points) > 0
+        except Exception as exc:
+            raise VectorStoreError("Qdrant repository check failed") from exc
+
     def _validate_vector(self, vector: list[float]) -> None:
         if len(vector) != self.vector_size or not all(math.isfinite(value) for value in vector):
             raise ValueError("Embedding vector has invalid dimension or values")

@@ -9,6 +9,13 @@ from uuid import uuid4
 from app.core.embeddings.service import EmbeddingError, EmbeddingProvider
 from app.core.repository_identity import repository_id
 from app.core.retrieval.cache import RedisContextCache
+from app.core.retrieval.filtering import (
+    filter_graph_evidence,
+    filter_readme_evidence,
+    filter_readme_hits,
+    is_readme_path,
+    readme_exclusion_requested,
+)
 from app.core.retrieval.graph import GraphRetrievalError, Neo4jGraphRetriever
 from app.core.vectors.store import QdrantVectorStore, VectorHit, VectorStoreError
 from app.models.retrieval import (
@@ -71,10 +78,10 @@ class HybridRetrievalService:
                 graph_depth=graph_depth,
                 max_context_chars=max_context_chars,
             )
-            cached_result = self.cache.get(cache_key)
+            cached_result = self.cache.get(cache_key, query=query)
             if cached_result is not None:
                 logger.debug("Cache hit for context query on repo %s", repo_id)
-                return cached_result
+                return filter_readme_evidence(cached_result, query)
 
         # 2. Execute Hybrid Retrieval Pipeline
         try:
@@ -82,6 +89,10 @@ class HybridRetrievalService:
             semantic_hits = self.vector_store.search(
                 repo_id, query_vector, top_k=top_k, score_threshold=self.score_threshold
             )
+            semantic_ranks = {
+                hit.point_id: rank for rank, hit in enumerate(semantic_hits, start=1)
+            }
+            semantic_hits = filter_readme_hits(semantic_hits, query)
             seed_ids = list(
                 dict.fromkeys(
                     str(hit.payload.get("entity_id"))
@@ -93,9 +104,11 @@ class HybridRetrievalService:
             graph_evidence = self.graph_retriever.expand(
                 repo_url, seed_ids, depth=graph_depth, limit=top_k * 10
             )
+            graph_evidence = filter_graph_evidence(graph_evidence, query)
             graph_hits = self.vector_store.get_chunks_for_entities(
                 repo_id, [evidence.entity_id for evidence in graph_evidence], limit=top_k * 20
             )
+            graph_hits = filter_readme_hits(graph_hits, query)
         except (EmbeddingError, VectorStoreError, GraphRetrievalError) as exc:
             logger.warning("Hybrid retrieval unavailable (%s)", type(exc).__name__)
             raise RetrievalUnavailable("Hybrid retrieval is temporarily unavailable") from exc
@@ -105,9 +118,9 @@ class HybridRetrievalService:
             graph_by_entity[evidence.entity_id].append(evidence)
 
         candidates: dict[str, dict] = {}
-        for rank, hit in enumerate(semantic_hits, start=1):
+        for hit in semantic_hits:
             item = self._candidate(candidates, hit)
-            item["semantic_rank"] = rank
+            item["semantic_rank"] = semantic_ranks[hit.point_id]
             item["semantic_score"] = hit.score
         for hit in graph_hits:
             item = self._candidate(candidates, hit)
@@ -118,7 +131,12 @@ class HybridRetrievalService:
                 item["graph_paths"] = [evidence.path for evidence in linked]
 
         ordered = sorted(
-            candidates.values(),
+            (
+                candidate
+                for candidate in candidates.values()
+                if not readme_exclusion_requested(query)
+                or not is_readme_path(candidate["payload"].get("file_path"))
+            ),
             key=lambda item: (
                 -self._rrf_score(item),
                 item["payload"].get("file_path", ""),

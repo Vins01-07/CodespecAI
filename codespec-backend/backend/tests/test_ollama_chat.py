@@ -1,0 +1,164 @@
+import asyncio
+import httpx
+import pytest
+
+from app.config import settings
+from app.core.llm.ollama import (
+    OllamaChatProvider,
+    OllamaIncompleteGeneration,
+    OllamaModelUnavailable,
+    OllamaResponseError,
+    OllamaTimeout,
+    OllamaUnavailable,
+)
+
+
+def make_provider(handler):
+    return OllamaChatProvider(
+        base_url="http://ollama.test",
+        model="qwen3.5:4b",
+        timeout=1,
+        temperature=0.2,
+        num_ctx=4096,
+        num_predict=1024,
+        max_concurrency=1,
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def test_ollama_successful_chat_response():
+    def handler(request):
+        payload = request.content
+        assert b'"model":"qwen3.5:4b"' in payload
+        assert b'"num_ctx":4096' in payload
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": "Grounded answer"}},
+        )
+
+    provider = make_provider(handler)
+    result = asyncio.run(provider.generate("system", "user"))
+    assert result == "Grounded answer"
+
+
+def test_ollama_normal_completion_metadata_and_thinking_are_not_exposed():
+    provider = make_provider(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "message": {
+                    "role": "assistant",
+                    "content": "Grounded answer",
+                    "thinking": "private reasoning",
+                },
+                "done": True,
+                "done_reason": "stop",
+                "eval_count": 42,
+            },
+        )
+    )
+
+    result = asyncio.run(provider.generate_result("system", "user"))
+
+    assert result.answer == "Grounded answer"
+    assert result.complete is True
+    assert result.completion_reason == "stop"
+    assert result.eval_count == 42
+    assert "private reasoning" not in result.answer
+
+
+def test_ollama_token_limit_is_reported_as_incomplete():
+    provider = make_provider(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": "Partial answer"},
+                "done": True,
+                "done_reason": "length",
+                "eval_count": 1024,
+            },
+        )
+    )
+
+    result = asyncio.run(provider.generate_result("system", "user"))
+    assert result.answer == "Partial answer"
+    assert result.complete is False
+    assert result.completion_reason == "length"
+    assert result.eval_count == 1024
+    with pytest.raises(OllamaIncompleteGeneration):
+        asyncio.run(provider.generate("system", "user"))
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {"done_reason": [], "eval_count": "not-a-count", "done": "yes"},
+    ],
+)
+def test_ollama_missing_or_malformed_completion_metadata_is_optional(metadata):
+    provider = make_provider(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": "Answer"},
+                **metadata,
+            },
+        )
+    )
+
+    result = asyncio.run(provider.generate_result("system", "user"))
+
+    assert result.answer == "Answer"
+    assert result.complete is None
+    assert result.completion_reason is None
+    assert result.eval_count is None
+
+
+def test_ollama_model_unavailable():
+    provider = make_provider(lambda request: httpx.Response(404, json={"error": "model not found"}))
+    with pytest.raises(OllamaModelUnavailable):
+        asyncio.run(provider.generate("system", "user"))
+
+
+def test_ollama_timeout():
+    def handler(request):
+        raise httpx.TimeoutException("timeout")
+
+    provider = make_provider(handler)
+    with pytest.raises(OllamaTimeout):
+        asyncio.run(provider.generate("system", "user"))
+
+
+def test_ollama_connection_error():
+    def handler(request):
+        raise httpx.ConnectError("connection refused")
+
+    provider = make_provider(handler)
+    with pytest.raises(OllamaUnavailable):
+        asyncio.run(provider.generate("system", "user"))
+
+
+@pytest.mark.parametrize("payload", [{"message": {}}, {"message": {"content": ""}}, {}])
+def test_ollama_malformed_response(payload):
+    provider = make_provider(lambda request: httpx.Response(200, json=payload))
+    with pytest.raises(OllamaResponseError):
+        asyncio.run(provider.generate("system", "user"))
+
+
+def test_resource_defaults_are_local_and_bounded():
+    assert settings.OLLAMA_MODEL == "qwen3.5:4b"
+    assert settings.OLLAMA_NUM_CTX == 4096
+    assert settings.OLLAMA_MAX_CONCURRENCY == 1
+
+
+def test_system_prompt_is_repository_neutral_and_grounded():
+    prompt = settings.OLLAMA_SYSTEM_PROMPT
+
+    assert "FastAPI" not in prompt
+    assert "Redis" not in prompt
+    assert "TruthLens" not in prompt
+    assert "actual file paths and symbols" in prompt
+    assert "directly calls" in prompt
+    assert "complete execution path" in prompt
+    assert "private internal reasoning" in prompt

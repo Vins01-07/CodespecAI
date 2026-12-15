@@ -3,6 +3,7 @@ import re
 from pydantic import Field
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from app.core.llm.prompts import CODESPEC_SYSTEM_PROMPT
 
 ##configuration for the appliication, including database connections, API prefixes, and other settings.
 class Settings(BaseSettings):
@@ -54,6 +55,17 @@ class Settings(BaseSettings):
     TASK_PENDING_TIMEOUT_SECONDS: int = Field(default=1800, ge=60)
     REDIS_CACHE_ENABLED: bool = True
     REDIS_CACHE_TTL_SECONDS: int = Field(default=3600, ge=1)
+
+    OLLAMA_BASE_URL: str = "http://host.docker.internal:11434"
+    OLLAMA_MODEL: str = "qwen3.5:4b"
+    OLLAMA_TIMEOUT: float = Field(default=120.0, gt=0)
+    OLLAMA_TEMPERATURE: float = Field(default=0.2, ge=0.0, le=2.0)
+    OLLAMA_NUM_PREDICT: int = Field(default=1024, ge=64, le=8192)
+    OLLAMA_NUM_CTX: int = Field(default=4096, ge=1024, le=32768)
+    OLLAMA_MAX_CONCURRENCY: int = Field(default=1, ge=1, le=16)
+    AI_TOP_K: int = Field(default=6, ge=1, le=20)
+    AI_MAX_CONTEXT_CHARS: int = Field(default=10000, ge=500, le=50000)
+    OLLAMA_SYSTEM_PROMPT: str = CODESPEC_SYSTEM_PROMPT
 
     @field_validator("EMBEDDING_DEVICE")
     @classmethod
