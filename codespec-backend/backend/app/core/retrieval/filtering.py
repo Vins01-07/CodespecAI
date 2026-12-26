@@ -15,6 +15,26 @@ _README_INSTRUCTION_PATTERNS = (
     re.compile(r"\bwithout\s+(?:using\s+)?(?:the\s+)?readme\b", re.I),
 )
 
+_CALL_CHAIN_PATTERNS = (
+    re.compile(r"->"),
+    re.compile(
+        r"\b(?:call\s*chain|call\s*graph|call\s*flow|execution\s*(?:path|flow|trace)|"
+        r"trace\b|walk\s+through|step\s+by\s+step|what\s+does\b[\s\S]{0,40}\bcall\b|"
+        r"how\s+does\b[\s\S]{0,60}\bcall\b|calls?\b[\s\S]{0,30}\b(?:chain|flow|sequence)\b)",
+        re.I,
+    ),
+)
+
+_CALLERS_QUERY_RE = re.compile(
+    r"\b(?:who\s+calls|what\s+calls|callers?\s+of|called\s+by)\b",
+    re.I,
+)
+
+
+def is_call_chain_query(query: str) -> bool:
+    """Return whether the query asks about function call chains or execution flow."""
+    return any(pattern.search(query) for pattern in _CALL_CHAIN_PATTERNS)
+
 
 def readme_exclusion_requested(query: str) -> bool:
     """Return whether the user explicitly asks to omit README files."""
@@ -34,18 +54,63 @@ def _readme_evidence_path(evidence: GraphEvidence) -> str | None:
     return evidence.file_path or evidence.entity_id
 
 
+def _is_calls_path(item: GraphEvidence) -> bool:
+    return bool(item.path.relationships) and all(rel == "CALLS" for rel in item.path.relationships)
+
+
+def _is_imports_only_path(item: GraphEvidence) -> bool:
+    return bool(item.path.relationships) and all(rel == "IMPORTS" for rel in item.path.relationships)
+
+
 def filter_graph_evidence(
     evidence: Iterable[GraphEvidence],
     query: str,
 ) -> list[GraphEvidence]:
-    if not readme_exclusion_requested(query):
-        return list(evidence)
-    return [
-        item
-        for item in evidence
-        if not is_readme_path(_readme_evidence_path(item))
-        and not any(is_readme_path(entity_id) for entity_id in item.path.entity_ids)
-    ]
+    items = list(evidence)
+    if readme_exclusion_requested(query):
+        items = [
+            item
+            for item in items
+            if not is_readme_path(_readme_evidence_path(item))
+            and not any(is_readme_path(entity_id) for entity_id in item.path.entity_ids)
+        ]
+
+    # Deduplicate identical graph paths while preserving priority order.
+    deduped: list[GraphEvidence] = []
+    seen_paths: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = set()
+    for item in items:
+        path_key = (
+            tuple(item.path.entity_ids),
+            tuple(item.path.relationships),
+            tuple(item.path.directions),
+        )
+        if path_key in seen_paths:
+            continue
+        seen_paths.add(path_key)
+        deduped.append(item)
+    items = deduped
+
+    if is_call_chain_query(query):
+        calls_only = [item for item in items if _is_calls_path(item)]
+        if calls_only:
+            items = calls_only
+            if not _CALLERS_QUERY_RE.search(query):
+                outgoing_only = [
+                    item
+                    for item in items
+                    if item.path.directions
+                    and all(direction == "outgoing" for direction in item.path.directions)
+                ]
+                if outgoing_only:
+                    items = outgoing_only
+    else:
+        has_calls = any(_is_calls_path(item) for item in items)
+        if has_calls:
+            non_imports = [item for item in items if not _is_imports_only_path(item)]
+            if non_imports:
+                items = non_imports
+
+    return items
 
 
 def filter_readme_evidence(

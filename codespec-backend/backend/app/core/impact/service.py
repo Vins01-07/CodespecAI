@@ -95,10 +95,18 @@ class ImpactService:
 
         relationship_expression = "|".join(_RELATIONSHIP_TYPES)
         dependencies_query = self._traversal_query(
-            relationship_expression, depth_limit, incoming=False
+            label=label,
+            key_property=key_property,
+            relationship_expression=relationship_expression,
+            depth_limit=depth_limit,
+            incoming=False,
         )
         dependents_query = self._traversal_query(
-            relationship_expression, depth_limit, incoming=True
+            label=label,
+            key_property=key_property,
+            relationship_expression=relationship_expression,
+            depth_limit=depth_limit,
+            incoming=True,
         )
 
         query_parameters = {
@@ -126,11 +134,13 @@ class ImpactService:
             raise ImpactStorageError("Impact graph query failed") from exc
 
         root = self._entity_from_record(root_record)
-        direct, transitive, dependencies_truncated = self._entries_from_records(
-            dependency_records, root.id
+        dependencies_truncated = len(dependency_records) > result_limit
+        affected_truncated = len(dependent_records) > result_limit
+        direct, transitive, entry_deps_truncated = self._entries_from_records(
+            dependency_records[:result_limit], root.id
         )
-        affected_direct, affected_transitive, affected_truncated = (
-            self._entries_from_records(dependent_records, root.id)
+        affected_direct, affected_transitive, entry_affected_truncated = (
+            self._entries_from_records(dependent_records[:result_limit], root.id)
         )
         affected = affected_direct + affected_transitive
 
@@ -144,8 +154,8 @@ class ImpactService:
             truncated=(
                 dependencies_truncated
                 or affected_truncated
-                or len(dependency_records) >= result_limit
-                or len(dependent_records) >= result_limit
+                or entry_deps_truncated
+                or entry_affected_truncated
             ),
         )
 
@@ -188,12 +198,17 @@ class ImpactService:
 
     @staticmethod
     def _traversal_query(
-        relationship_expression: str, depth_limit: int, incoming: bool
+        label: str,
+        key_property: str,
+        relationship_expression: str,
+        depth_limit: int,
+        incoming: bool,
     ) -> str:
+        root_pattern = f"(root:{label} {{repo_url: $repo_url, {key_property}: $entity_id}})"
         traversal = (
-            f"(root)<-[rels:{relationship_expression}*1..{depth_limit}]-(node)"
+            f"{root_pattern}<-[rels:{relationship_expression}*1..{depth_limit}]-(node)"
             if incoming
-            else f"(root)-[rels:{relationship_expression}*1..{depth_limit}]->(node)"
+            else f"{root_pattern}-[rels:{relationship_expression}*1..{depth_limit}]->(node)"
         )
         return f"""
             MATCH p = {traversal}
@@ -202,7 +217,7 @@ class ImpactService:
                       WHERE type(rel) IN $relationship_types)
             WITH p, node, length(p) AS depth
             ORDER BY depth ASC
-            LIMIT $limit
+            LIMIT $limit + 1
             RETURN [candidate IN nodes(p) | {{
                        id: coalesce(candidate.id, candidate.path),
                        kind: labels(candidate)[0],

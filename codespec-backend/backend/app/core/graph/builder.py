@@ -209,19 +209,37 @@ class RepoSymbolTable:
                     if stem not in ("__init__", "index"):
                         self.module_aliases[file_path][stem] = target_file
 
-                for name in imp.names:
-                    if name == "*":
+                for raw_name in imp.names:
+                    if raw_name == "*":
                         for cls in self.classes_by_file.get(target_file, {}).values():
                             self.imported_symbols[file_path][cls.name] = cls.id or ""
                         for fn in self.top_level_funcs_by_file.get(target_file, {}).values():
                             self.imported_symbols[file_path][fn.name] = fn.id or ""
+                        continue
+
+                    if " as " in raw_name:
+                        orig_name, alias_name = (p.strip() for p in raw_name.split(" as ", 1))
                     else:
-                        cls = self.classes_by_file.get(target_file, {}).get(name)
-                        if cls and cls.id:
-                            self.imported_symbols[file_path][name] = cls.id
-                        fn = self.top_level_funcs_by_file.get(target_file, {}).get(name)
-                        if fn and fn.id:
-                            self.imported_symbols[file_path][name] = fn.id
+                        orig_name = raw_name.strip()
+                        alias_name = orig_name
+
+                    cls = self.classes_by_file.get(target_file, {}).get(orig_name)
+                    if cls and cls.id:
+                        self.imported_symbols[file_path][alias_name] = cls.id
+                    fn = self.top_level_funcs_by_file.get(target_file, {}).get(orig_name)
+                    if fn and fn.id:
+                        self.imported_symbols[file_path][alias_name] = fn.id
+
+                    if not cls and not fn:
+                        target_dir = posixpath.dirname(target_file)
+                        for ext in (".py", ".ts", ".tsx", ".js", ".jsx", "/__init__.py"):
+                            sub_cand = posixpath.normpath(
+                                posixpath.join(target_dir, orig_name + ext)
+                            )
+                            if sub_cand in self.files_by_path:
+                                self.resolved_file_imports[file_path].add(sub_cand)
+                                self.module_aliases[file_path][alias_name] = sub_cand
+                                break
 
     def resolve_class(self, caller_file: str, class_name: str) -> ClassDef | None:
         caller_file = self._norm(caller_file)
@@ -316,15 +334,17 @@ class RepoSymbolTable:
 
             return None
 
-        # 4. Qualified call: `prefix.method`
+        # 4. Qualified call: `prefix.method` or `pkg.mod.method`
         parts = call_clean.split(".")
-        if len(parts) == 2:
-            prefix, method = parts[0], parts[1]
-            if prefix in self.module_aliases.get(caller_file, {}):
-                target_file = self.module_aliases[caller_file][prefix]
-                if method in self.top_level_funcs_by_file.get(target_file, {}):
-                    return self.top_level_funcs_by_file[target_file][method]
+        if len(parts) >= 2:
+            method = parts[-1]
+            for prefix in (".".join(parts[:-1]), parts[-2], parts[0]):
+                if prefix in self.module_aliases.get(caller_file, {}):
+                    target_file = self.module_aliases[caller_file][prefix]
+                    if method in self.top_level_funcs_by_file.get(target_file, {}):
+                        return self.top_level_funcs_by_file[target_file][method]
 
+            prefix = parts[-2]
             cls = self.resolve_class(caller_file, prefix)
             if cls:
                 m = self.methods_by_class.get((self._norm(cls.file_path), cls.name), {}).get(method)
@@ -695,15 +715,40 @@ ON MATCH SET
                 """
                 MATCH (r:Repository {url: $url})-[:CONTAINS]->(f:File)
                 OPTIONAL MATCH (f)-[:DEFINES]->(n)
+                WITH f, collect(n) AS defined_nodes
+                WITH [
+                    {
+                        file_path: f.path,
+                        language: f.language,
+                        node_type: "File",
+                        id: f.path,
+                        name: f.path,
+                        line_start: null,
+                        line_end: null,
+                        docstring: null
+                    }
+                ] + [
+                    n IN defined_nodes | {
+                        file_path: f.path,
+                        language: f.language,
+                        node_type: labels(n)[0],
+                        id: n.id,
+                        name: n.name,
+                        line_start: n.line_start,
+                        line_end: n.line_end,
+                        docstring: n.docstring
+                    }
+                ] AS rows
+                UNWIND rows AS row
                 RETURN
-                    f.path       AS file_path,
-                    f.language   AS language,
-                    labels(n)[0] AS node_type,
-                    n.id         AS id,
-                    n.name       AS name,
-                    n.line_start AS line_start,
-                    n.line_end   AS line_end,
-                    n.docstring  AS docstring
+                    row.file_path  AS file_path,
+                    row.language   AS language,
+                    row.node_type  AS node_type,
+                    row.id         AS id,
+                    row.name       AS name,
+                    row.line_start AS line_start,
+                    row.line_end   AS line_end,
+                    row.docstring  AS docstring
                 SKIP $skip LIMIT $limit
                 """,
                 url=repo_url,
@@ -721,15 +766,15 @@ ON MATCH SET
                 """
                 MATCH (a {repo_url: $url})-[r]->(b {repo_url: $url})
                 RETURN
-                    labels(a)[0] AS from_type,
-                    a.id         AS from_id,
-                    a.name       AS from_name,
-                    a.path       AS from_path,
-                    type(r)      AS relationship,
-                    labels(b)[0] AS to_type,
-                    b.id         AS to_id,
-                    b.name       AS to_name,
-                    b.path       AS to_path
+                    labels(a)[0]             AS from_type,
+                    coalesce(a.id, a.path)   AS from_id,
+                    coalesce(a.name, a.path) AS from_name,
+                    a.path                   AS from_path,
+                    type(r)                  AS relationship,
+                    labels(b)[0]             AS to_type,
+                    coalesce(b.id, b.path)   AS to_id,
+                    coalesce(b.name, b.path) AS to_name,
+                    b.path                   AS to_path
                 SKIP $skip LIMIT $limit
                 """,
                 url=repo_url,

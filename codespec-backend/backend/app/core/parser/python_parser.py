@@ -255,11 +255,17 @@ class PythonParser(BaseParser):
 
     def _extract_imports(self, root: Node, source: bytes) -> list[ImportDef]:
         results: list[ImportDef] = []
-        for child in root.children:
-            if child.type == "import_statement":
-                results.extend(self._parse_import(child, source))
-            elif child.type == "import_from_statement":
-                results.append(self._parse_import_from(child, source))
+
+        def _walk(node: Node) -> None:
+            for child in node.children:
+                if child.type == "import_statement":
+                    results.extend(self._parse_import(child, source))
+                elif child.type == "import_from_statement":
+                    results.append(self._parse_import_from(child, source))
+                elif child.type not in ("class_definition", "function_definition"):
+                    _walk(child)
+
+        _walk(root)
         return results
 
     def _parse_import(self, node: Node, source: bytes) -> list[ImportDef]:
@@ -279,16 +285,29 @@ class PythonParser(BaseParser):
 
     def _parse_import_from(self, node: Node, source: bytes) -> ImportDef:
         """from .utils import helper, other as o"""
-        # Count leading dots for relative imports
-        dots = sum(1 for c in node.children if c.type in (".", "..."))
         module_node = node.child_by_field_name("module_name")
         module = self._node_text(module_node, source) if module_node else ""
+        dots = sum(1 for c in node.children if c.type in (".", "..."))
+        is_relative = (
+            dots > 0
+            or module.startswith(".")
+            or (module_node is not None and module_node.type == "relative_import")
+        )
+
         names: list[str] = []
+        seen_import_kw = False
         for child in node.children:
+            if child.type == "import":
+                seen_import_kw = True
+                continue
+            if child == module_node:
+                continue
             if child.type == "import_from_as_names":
                 for inner in child.children:
-                    if inner.type in ("identifier", "aliased_import"):
+                    if inner.type in ("identifier", "dotted_name", "aliased_import"):
                         names.append(self._node_text(inner, source))
             elif child.type == "wildcard_import":
                 names.append("*")
-        return ImportDef(module=module, names=names, is_relative=dots > 0)
+            elif seen_import_kw and child.type in ("identifier", "dotted_name", "aliased_import"):
+                names.append(self._node_text(child, source))
+        return ImportDef(module=module, names=names, is_relative=is_relative)

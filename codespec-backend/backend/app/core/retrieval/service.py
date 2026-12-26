@@ -10,13 +10,17 @@ from app.core.embeddings.service import EmbeddingError, EmbeddingProvider
 from app.core.repository_identity import repository_id
 from app.core.retrieval.cache import RedisContextCache
 from app.core.retrieval.filtering import (
+    _CALLERS_QUERY_RE,
+    _is_calls_path,
     filter_graph_evidence,
     filter_readme_evidence,
     filter_readme_hits,
+    is_call_chain_query,
     is_readme_path,
     readme_exclusion_requested,
 )
 from app.core.retrieval.graph import GraphRetrievalError, Neo4jGraphRetriever
+from app.core.retrieval.symbols import extract_query_symbols
 from app.core.vectors.store import QdrantVectorStore, VectorHit, VectorStoreError
 from app.models.retrieval import (
     ContextItem,
@@ -93,20 +97,81 @@ class HybridRetrievalService:
                 hit.point_id: rank for rank, hit in enumerate(semantic_hits, start=1)
             }
             semantic_hits = filter_readme_hits(semantic_hits, query)
+
+            query_symbols = extract_query_symbols(query)
+            exact_hits: list[VectorHit] = []
+            exact_lookup = getattr(self.vector_store, "get_chunks_for_entity_names", None)
+            if query_symbols and callable(exact_lookup):
+                exact_hits = filter_readme_hits(
+                    exact_lookup(repo_id, query_symbols, limit=max(top_k * 4, 20)),
+                    query,
+                )
+            symbol_order = {name: idx for idx, name in enumerate(query_symbols)}
+            exact_hits.sort(
+                key=lambda hit: (
+                    symbol_order.get(str(hit.payload.get("entity_name") or ""), len(symbol_order)),
+                    str(hit.payload.get("file_path") or ""),
+                    int(hit.payload.get("start_line") or 0),
+                )
+            )
+            exact_ranks = {
+                hit.point_id: rank for rank, hit in enumerate(exact_hits, start=1)
+            }
+
             seed_ids = list(
                 dict.fromkeys(
                     str(hit.payload.get("entity_id"))
-                    for hit in semantic_hits
+                    for hit in [*exact_hits, *semantic_hits]
                     if hit.payload.get("entity_id")
                     and hit.payload.get("entity_type") in {"class", "function", "method", "file"}
                 )
             )
+            graph_symbol_lookup = getattr(self.graph_retriever, "find_entities_by_name", None)
+            if query_symbols and callable(graph_symbol_lookup):
+                for entity_id in graph_symbol_lookup(repo_url, query_symbols, limit=50):
+                    if entity_id not in seed_ids:
+                        seed_ids.append(entity_id)
+
+            effective_graph_depth = (
+                max(graph_depth, 2)
+                if graph_depth > 0 and is_call_chain_query(query)
+                else graph_depth
+            )
             graph_evidence = self.graph_retriever.expand(
-                repo_url, seed_ids, depth=graph_depth, limit=top_k * 10
+                repo_url, seed_ids, depth=effective_graph_depth, limit=top_k * 10
             )
             graph_evidence = filter_graph_evidence(graph_evidence, query)
+            max_graph_evidence = max(top_k * 2, 10)
+            if len(graph_evidence) > max_graph_evidence:
+                graph_evidence = graph_evidence[:max_graph_evidence]
+            known_hit_entities = {
+                str(hit.payload.get("entity_id"))
+                for hit in [*semantic_hits, *exact_hits]
+                if hit.payload.get("entity_id")
+            }
+            seed_set = set(seed_ids)
+            graph_entity_ids = list(
+                dict.fromkeys(
+                    entity_id
+                    for evidence in graph_evidence
+                    for entity_id in (
+                        [evidence.entity_id]
+                        + (
+                            [
+                                path_id
+                                for path_id in evidence.path.entity_ids
+                                if path_id not in known_hit_entities
+                                and (path_id in seed_set or evidence.path.depth > 1)
+                            ]
+                            if _is_calls_path(evidence)
+                            else []
+                        )
+                    )
+                    if entity_id
+                )
+            )
             graph_hits = self.vector_store.get_chunks_for_entities(
-                repo_id, [evidence.entity_id for evidence in graph_evidence], limit=top_k * 20
+                repo_id, graph_entity_ids, limit=top_k * 20
             )
             graph_hits = filter_readme_hits(graph_hits, query)
         except (EmbeddingError, VectorStoreError, GraphRetrievalError) as exc:
@@ -114,14 +179,52 @@ class HybridRetrievalService:
             raise RetrievalUnavailable("Hybrid retrieval is temporarily unavailable") from exc
 
         graph_by_entity: dict[str, list[GraphEvidence]] = defaultdict(list)
+        path_info_by_entity: dict[str, tuple[int, bool]] = {}
+        call_chain_depth_by_entity: dict[str, int] = {}
+        call_chain_mode = is_call_chain_query(query)
+        allow_incoming_calls = bool(_CALLERS_QUERY_RE.search(query))
+
         for evidence in graph_evidence:
             graph_by_entity[evidence.entity_id].append(evidence)
+            if _is_calls_path(evidence):
+                directions = evidence.path.directions
+                for hop_idx, path_entity_id in enumerate(evidence.path.entity_ids):
+                    is_direct_hop = (
+                        hop_idx == 1
+                        and len(directions) >= 1
+                        and directions[0] == "outgoing"
+                    )
+                    prev_rank, prev_direct = path_info_by_entity.get(
+                        path_entity_id, (evidence.rank, False)
+                    )
+                    path_info_by_entity[path_entity_id] = (
+                        min(prev_rank, evidence.rank),
+                        prev_direct or is_direct_hop,
+                    )
+
+                if call_chain_mode and (
+                    allow_incoming_calls
+                    or (directions and all(direction == "outgoing" for direction in directions))
+                ):
+                    for hop_idx, path_entity_id in enumerate(evidence.path.entity_ids):
+                        prev_depth = call_chain_depth_by_entity.get(path_entity_id)
+                        call_chain_depth_by_entity[path_entity_id] = (
+                            hop_idx if prev_depth is None else min(prev_depth, hop_idx)
+                        )
+                    ev_depth = evidence.path.depth
+                    prev_ev_depth = call_chain_depth_by_entity.get(evidence.entity_id)
+                    call_chain_depth_by_entity[evidence.entity_id] = (
+                        ev_depth if prev_ev_depth is None else min(prev_ev_depth, ev_depth)
+                    )
 
         candidates: dict[str, dict] = {}
         for hit in semantic_hits:
             item = self._candidate(candidates, hit)
             item["semantic_rank"] = semantic_ranks[hit.point_id]
             item["semantic_score"] = hit.score
+        for hit in exact_hits:
+            item = self._candidate(candidates, hit)
+            item["exact_rank"] = exact_ranks[hit.point_id]
         for hit in graph_hits:
             item = self._candidate(candidates, hit)
             entity_id = str(hit.payload.get("entity_id") or "")
@@ -129,6 +232,38 @@ class HybridRetrievalService:
             if linked:
                 item["graph_rank"] = min(evidence.rank for evidence in linked)
                 item["graph_paths"] = [evidence.path for evidence in linked]
+                item["has_direct_calls"] = any(
+                    self._is_direct_outgoing_calls_path(evidence.path)
+                    for evidence in linked
+                )
+            elif entity_id in path_info_by_entity:
+                rank, is_direct = path_info_by_entity[entity_id]
+                item["graph_rank"] = rank
+                item["has_direct_calls"] = is_direct
+
+        def _sort_key(item: dict) -> tuple:
+            if call_chain_mode and call_chain_depth_by_entity:
+                entity_id = str(item["payload"].get("entity_id") or "")
+                if entity_id in call_chain_depth_by_entity:
+                    tier = 0
+                    depth_order = call_chain_depth_by_entity[entity_id]
+                else:
+                    tier = 1
+                    depth_order = 999
+                return (
+                    tier,
+                    depth_order,
+                    -self._rrf_score(item),
+                    item["payload"].get("file_path", ""),
+                    item["payload"].get("start_line", 0),
+                    item["point_id"],
+                )
+            return (
+                -self._rrf_score(item),
+                item["payload"].get("file_path", ""),
+                item["payload"].get("start_line", 0),
+                item["point_id"],
+            )
 
         ordered = sorted(
             (
@@ -137,13 +272,26 @@ class HybridRetrievalService:
                 if not readme_exclusion_requested(query)
                 or not is_readme_path(candidate["payload"].get("file_path"))
             ),
-            key=lambda item: (
-                -self._rrf_score(item),
-                item["payload"].get("file_path", ""),
-                item["payload"].get("start_line", 0),
-                item["point_id"],
-            ),
+            key=_sort_key,
         )
+        deduped_ordered: list[dict] = []
+        seen_locations: set[tuple[str, str, int, int]] = set()
+        for candidate in ordered:
+            payload = candidate["payload"]
+            norm_path = str(payload.get("file_path") or "").replace("\\", "/")
+            entity_key = str(payload.get("entity_id") or payload.get("entity_name") or "")
+            loc_key = (
+                norm_path,
+                entity_key,
+                int(payload.get("start_line") or 0),
+                int(payload.get("end_line") or 0),
+            )
+            if norm_path and loc_key in seen_locations:
+                continue
+            if norm_path:
+                seen_locations.add(loc_key)
+            deduped_ordered.append(candidate)
+        ordered = deduped_ordered
         truncated = len(ordered) > top_k
         context_items: list[ContextItem] = []
         remaining_chars = max_context_chars
@@ -194,6 +342,14 @@ class HybridRetrievalService:
         return response
 
     @staticmethod
+    def _is_direct_outgoing_calls_path(path: RetrievalGraphPath) -> bool:
+        return (
+            path.depth == 1
+            and path.relationships == ["CALLS"]
+            and path.directions == ["outgoing"]
+        )
+
+    @staticmethod
     def _candidate(candidates: dict[str, dict], hit: VectorHit) -> dict:
         return candidates.setdefault(
             hit.point_id,
@@ -204,9 +360,13 @@ class HybridRetrievalService:
         k = constant if constant is not None else getattr(self, "rrf_k", 60)
         sem_weight = getattr(self, "semantic_weight", 1.0)
         gr_weight = getattr(self, "graph_weight", 1.0)
+        exact_weight = getattr(self, "exact_symbol_weight", 1.5)
         score = 0.0
         if candidate.get("semantic_rank") is not None:
             score += sem_weight / (k + candidate["semantic_rank"])
         if candidate.get("graph_rank") is not None:
-            score += gr_weight / (k + candidate["graph_rank"])
+            calls_weight = 1.0 if candidate.get("has_direct_calls", True) else 0.5
+            score += (gr_weight * calls_weight) / (k + candidate["graph_rank"])
+        if candidate.get("exact_rank") is not None:
+            score += exact_weight / (k + candidate["exact_rank"])
         return score

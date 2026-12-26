@@ -25,7 +25,14 @@ class VectorHit:
 
 
 class QdrantVectorStore:
-    PAYLOAD_INDEX_FIELDS = ("repository_id", "file_path", "entity_id", "entity_type", "file_revision")
+    PAYLOAD_INDEX_FIELDS = (
+        "repository_id",
+        "file_path",
+        "entity_id",
+        "entity_name",
+        "entity_type",
+        "file_revision",
+    )
 
     def __init__(
         self,
@@ -244,7 +251,17 @@ class QdrantVectorStore:
     def get_chunks_for_entities(
         self, repository_key: str, entity_ids: list[str], limit: int = 500
     ) -> list[VectorHit]:
-        if not repository_key or not str(repository_key).strip() or not entity_ids:
+        return self._scroll_by_field(repository_key, "entity_id", entity_ids, limit=limit)
+
+    def get_chunks_for_entity_names(
+        self, repository_key: str, entity_names: list[str], limit: int = 100
+    ) -> list[VectorHit]:
+        return self._scroll_by_field(repository_key, "entity_name", entity_names, limit=limit)
+
+    def _scroll_by_field(
+        self, repository_key: str, field_name: str, values: list[str], limit: int = 500
+    ) -> list[VectorHit]:
+        if not repository_key or not str(repository_key).strip() or not values:
             return []
         models = self._models()
         scroll_filter = models.Filter(
@@ -253,7 +270,7 @@ class QdrantVectorStore:
                     key="repository_id", match=models.MatchValue(value=repository_key)
                 ),
                 models.FieldCondition(
-                    key="entity_id", match=models.MatchAny(any=entity_ids)
+                    key=field_name, match=models.MatchAny(any=values)
                 ),
             ]
         )
