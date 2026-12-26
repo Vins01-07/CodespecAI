@@ -48,6 +48,11 @@ class TaskRunRecord:
     last_heartbeat_at: str | None = None
 
     def to_response(self) -> TaskStatusResponse:
+        failed_file_details = (
+            self.result.get("failed_file_details")
+            if self.status == "SUCCESS" and isinstance(self.result, dict)
+            else None
+        )
         return TaskStatusResponse(
             task_id=self.task_id,
             status=self.status,
@@ -59,6 +64,7 @@ class TaskRunRecord:
             files_indexed=self.files_indexed,
             chunks_indexed=self.chunks_indexed,
             failed_files=self.failed_files,
+            failed_file_details=failed_file_details if isinstance(failed_file_details, list) else None,
             retry_count=self.retry_count,
             created_at=self.created_at,
             started_at=self.started_at,
@@ -607,10 +613,18 @@ class TaskHistoryRepository:
                 refreshed = self._safe_get_task(task_id)
                 if refreshed is not None:
                     return refreshed.to_response()
+            failed_file_details = (
+                result_payload.get("failed_file_details")
+                if isinstance(result_payload, dict)
+                else None
+            )
             return TaskStatusResponse(
                 task_id=task_id,
                 status="SUCCESS",
                 result=result_payload if isinstance(result_payload, dict) else None,
+                failed_file_details=(
+                    failed_file_details if isinstance(failed_file_details, list) else None
+                ),
             )
 
         if redis_status == "FAILURE":

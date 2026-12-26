@@ -81,18 +81,19 @@ class OllamaChatProvider:
         self, system_prompt: str, user_prompt: str
     ) -> OllamaGenerationResult:
         payload = {
-            "model": self.model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "stream": False,
-            "options": {
-                "temperature": self.temperature,
-                "num_ctx": self.num_ctx,
-                "num_predict": self.num_predict,
-            },
-        }
+    "model": self.model,
+    "messages": [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ],
+    "think": False,
+    "stream": False,
+    "options": {
+        "temperature": self.temperature,
+        "num_ctx": self.num_ctx,
+        "num_predict": self.num_predict,
+    },
+}
         url = f"{self.base_url}/api/chat"
 
         async with self._semaphore:

@@ -81,7 +81,7 @@ class FakeSession:
                     "file_path": "src/b.py",
                     "line_start": 5,
                     "line_end": 7,
-                    "relationship": "CALLS",
+                    "rel_type": "CALLS",
                     "direction": "outgoing",
                 }
             ]

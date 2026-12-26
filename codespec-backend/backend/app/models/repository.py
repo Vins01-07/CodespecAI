@@ -35,6 +35,7 @@ class TaskStatusResponse(BaseModel):
     files_indexed: Optional[int] = None
     chunks_indexed: Optional[int] = None
     failed_files: Optional[int] = None
+    failed_file_details: Optional[list[dict[str, Any]]] = None
     retry_count: Optional[int] = None
     created_at: Optional[str] = None
     started_at: Optional[str] = None

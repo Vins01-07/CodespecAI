@@ -2,7 +2,7 @@ import asyncio
 import httpx
 import pytest
 
-from app.config import settings
+from app.config import Settings, settings
 from app.core.llm.ollama import (
     OllamaChatProvider,
     OllamaIncompleteGeneration,
@@ -20,7 +20,7 @@ def make_provider(handler):
         timeout=1,
         temperature=0.2,
         num_ctx=4096,
-        num_predict=1024,
+        num_predict=2048,
         max_concurrency=1,
         transport=httpx.MockTransport(handler),
     )
@@ -31,6 +31,7 @@ def test_ollama_successful_chat_response():
         payload = request.content
         assert b'"model":"qwen3.5:4b"' in payload
         assert b'"num_ctx":4096' in payload
+        assert b'"num_predict":2048' in payload
         return httpx.Response(
             200,
             json={"message": {"role": "assistant", "content": "Grounded answer"}},
@@ -75,7 +76,7 @@ def test_ollama_token_limit_is_reported_as_incomplete():
                 "message": {"role": "assistant", "content": "Partial answer"},
                 "done": True,
                 "done_reason": "length",
-                "eval_count": 1024,
+                "eval_count": 2048,
             },
         )
     )
@@ -84,7 +85,7 @@ def test_ollama_token_limit_is_reported_as_incomplete():
     assert result.answer == "Partial answer"
     assert result.complete is False
     assert result.completion_reason == "length"
-    assert result.eval_count == 1024
+    assert result.eval_count == 2048
     with pytest.raises(OllamaIncompleteGeneration):
         asyncio.run(provider.generate("system", "user"))
 
@@ -147,9 +148,13 @@ def test_ollama_malformed_response(payload):
 
 
 def test_resource_defaults_are_local_and_bounded():
-    assert settings.OLLAMA_MODEL == "qwen3.5:4b"
-    assert settings.OLLAMA_NUM_CTX == 4096
-    assert settings.OLLAMA_MAX_CONCURRENCY == 1
+    default_settings = Settings(_env_file=None)
+    assert default_settings.OLLAMA_MODEL == "qwen3.5:4b"
+    assert default_settings.OLLAMA_TIMEOUT == 120.0
+    assert default_settings.OLLAMA_NUM_CTX == 4096
+    assert default_settings.OLLAMA_NUM_PREDICT == 2048
+    assert default_settings.OLLAMA_MAX_CONCURRENCY == 1
+    assert settings.OLLAMA_NUM_PREDICT == 2048
 
 
 def test_system_prompt_is_repository_neutral_and_grounded():

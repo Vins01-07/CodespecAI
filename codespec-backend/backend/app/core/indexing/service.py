@@ -62,7 +62,7 @@ class RepositoryIndexingService:
     ) -> dict[str, Any]:
         paths = self._discover_files(root)
         indexed_paths: set[str] = set()
-        failed_files = 0
+        failed_file_details: list[dict[str, str]] = []
         files_indexed = 0
         chunks_indexed = 0
 
@@ -86,7 +86,13 @@ class RepositoryIndexingService:
             try:
                 if path.stat().st_size > self.max_file_bytes:
                     logger.warning("Skipping '%s': file size exceeds max_file_bytes (%d)", relative_path, self.max_file_bytes)
-                    failed_files += 1
+                    failed_file_details.append(
+                        {
+                            "file_path": relative_path,
+                            "reason": f"File size exceeds max_file_bytes ({self.max_file_bytes})",
+                            "error_type": "FileTooLarge",
+                        }
+                    )
                     continue
                 if path.suffix.lower() == ".md":
                     chunks = self.chunker.chunk_markdown_file(repo_url, root, relative_path)
@@ -94,7 +100,13 @@ class RepositoryIndexingService:
                     summary = self.parser_registry.parse_file(path, base_dir=root)
                     if summary is None:
                         logger.warning("Skipping '%s': parser returned no summary", relative_path)
-                        failed_files += 1
+                        failed_file_details.append(
+                            {
+                                "file_path": relative_path,
+                                "reason": "Parser returned no summary",
+                                "error_type": "ParserReturnedNoSummary",
+                            }
+                        )
                         continue
                     chunks = self.chunker.chunk_source_file(repo_url, root, summary)
 
@@ -110,10 +122,22 @@ class RepositoryIndexingService:
                 logger.debug("Indexed '%s': %d chunks generated", relative_path, chunk_count)
             except ChunkingError as exc:
                 logger.warning("Repository file skipped during indexing (%s): %s", relative_path, exc)
-                failed_files += 1
+                failed_file_details.append(
+                    {
+                        "file_path": relative_path,
+                        "reason": str(exc) or type(exc).__name__,
+                        "error_type": type(exc).__name__,
+                    }
+                )
             except Exception as exc:
                 logger.error("Failed to index file '%s' (%s): %s", relative_path, type(exc).__name__, exc, exc_info=True)
-                failed_files += 1
+                failed_file_details.append(
+                    {
+                        "file_path": relative_path,
+                        "reason": str(exc) or type(exc).__name__,
+                        "error_type": type(exc).__name__,
+                    }
+                )
             finally:
                 if progress_callback is not None:
                     progress_callback(
@@ -121,10 +145,11 @@ class RepositoryIndexingService:
                             "files_scanned": len(paths),
                             "files_indexed": files_indexed,
                             "chunks_indexed": chunks_indexed,
-                            "failed_files": failed_files,
+                            "failed_files": len(failed_file_details),
                         }
                     )
 
+        failed_files = len(failed_file_details)
         if failed_files == 0:
             self.vector_store.delete_missing_files(repository_key, indexed_paths)
 
@@ -143,6 +168,7 @@ class RepositoryIndexingService:
             "files_indexed": files_indexed,
             "chunks_indexed": chunks_indexed,
             "failed_files": failed_files,
+            "failed_file_details": failed_file_details,
             "status": "partial" if failed_files else "complete",
         }
 

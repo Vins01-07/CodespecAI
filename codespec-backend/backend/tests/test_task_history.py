@@ -471,3 +471,42 @@ def test_task_status_api_serves_durable_neo4j_history_when_redis_expired(monkeyp
         client.close()
         app.dependency_overrides.clear()
 
+
+def test_task_history_persists_and_exposes_failed_file_details():
+    store = InMemoryNeo4jTaskStore()
+    repo = TaskHistoryRepository(session_factory=store.session_factory)
+    details = [
+        {
+            "file_path": "src/large.py",
+            "reason": "File size exceeds max_file_bytes (50)",
+            "error_type": "FileTooLarge",
+        }
+    ]
+    payload = {
+        "repository_id": "hash",
+        "files_scanned": 2,
+        "files_indexed": 1,
+        "chunks_indexed": 3,
+        "failed_files": 1,
+        "failed_file_details": details,
+        "status": "partial",
+    }
+
+    repo.record_success("partial-task-1", payload, task_name="codespec.index_repository", repo_url="https://github.com/org/repo")
+    resolved = repo.resolve_status("partial-task-1", lambda _tid: None)
+
+    assert resolved.status == "SUCCESS"
+    assert resolved.failed_files == 1
+    assert resolved.failed_file_details == details
+    assert resolved.result["failed_file_details"] == details
+
+    # Backward compatibility when result has no failed_file_details
+    repo.record_success(
+        "legacy-task-1",
+        {"repository_id": "hash", "files_scanned": 1, "files_indexed": 1, "chunks_indexed": 2, "failed_files": 0, "status": "complete"},
+        task_name="codespec.index_repository",
+        repo_url="https://github.com/org/repo",
+    )
+    legacy = repo.resolve_status("legacy-task-1", lambda _tid: None)
+    assert legacy.failed_file_details is None
+

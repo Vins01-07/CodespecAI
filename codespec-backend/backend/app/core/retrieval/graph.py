@@ -13,6 +13,26 @@ logger = logging.getLogger(__name__)
 _RELATIONSHIP_TYPES = ("CALLS", "INSTANTIATES", "USES", "EXTENDS", "IMPORTS")
 
 
+def _record_priority(record: dict[str, Any]) -> tuple[int, str, str, str]:
+    """Order graph neighbors so outgoing CALLS rank ahead of other edges."""
+    rel = str(record.get("rel_type") or "")
+    direction = str(record.get("direction") or "")
+    if rel == "CALLS" and direction == "outgoing":
+        tier = 0
+    elif rel == "CALLS":
+        tier = 1
+    elif rel in {"INSTANTIATES", "USES", "EXTENDS"}:
+        tier = 2
+    else:
+        tier = 3
+    return (
+        tier,
+        str(record.get("entity_id") or ""),
+        str(record.get("source_id") or ""),
+        rel,
+    )
+
+
 class GraphRetrievalError(RuntimeError):
     """Raised when Neo4j cannot provide structural retrieval evidence."""
 
@@ -20,6 +40,44 @@ class GraphRetrievalError(RuntimeError):
 class Neo4jGraphRetriever:
     def __init__(self, session_factory: Callable[[], Any] = get_session) -> None:
         self._session_factory = session_factory
+
+    def find_entities_by_name(
+        self, repo_url: str, entity_names: list[str], limit: int = 50
+    ) -> list[str]:
+        """Return repository-scoped entity IDs whose symbol name matches any candidate."""
+        names = list(dict.fromkeys(name.strip() for name in entity_names if name and name.strip()))
+        if not repo_url.strip() or not names:
+            return []
+        result_limit = min(max(limit, 1), 200)
+        query = """
+            MATCH (node {repo_url: $repo_url})
+            WHERE (node:Function OR node:Class)
+              AND node.name IN $entity_names
+              AND node.id IS NOT NULL
+            RETURN node.id AS entity_id
+            ORDER BY CASE WHEN node:Function THEN 0 ELSE 1 END, entity_id
+            LIMIT $limit
+        """
+        try:
+            with self._session_factory() as session:
+                records = list(
+                    session.run(
+                        query,
+                        repo_url=repo_url,
+                        entity_names=names,
+                        limit=result_limit,
+                    )
+                )
+        except Exception as exc:
+            logger.warning("Graph symbol lookup failed (%s)", type(exc).__name__)
+            raise GraphRetrievalError("Graph symbol lookup failed") from exc
+        return list(
+            dict.fromkeys(
+                str(record.get("entity_id"))
+                for record in records
+                if record.get("entity_id")
+            )
+        )
 
     def expand(
         self, repo_url: str, seed_entity_ids: list[str], depth: int = 1, limit: int = 100
@@ -38,8 +96,8 @@ class Neo4jGraphRetriever:
         query = """
             MATCH (source {repo_url: $repo_url})
             WHERE coalesce(source.id, source.path) IN $source_ids
-            MATCH (source)-[relationship]-(neighbor)
-            WHERE type(relationship) IN $relationship_types
+            MATCH (source)-[rel]-(neighbor)
+            WHERE type(rel) IN $relationship_types
               AND neighbor.repo_url = $repo_url
             RETURN coalesce(source.id, source.path) AS source_id,
                    coalesce(neighbor.id, neighbor.path) AS entity_id,
@@ -48,10 +106,16 @@ class Neo4jGraphRetriever:
                    coalesce(neighbor.file_path, neighbor.path) AS file_path,
                    neighbor.line_start AS line_start,
                    neighbor.line_end AS line_end,
-                   type(relationship) AS relationship,
-                   CASE WHEN startNode(relationship) = source
+                   type(rel) AS rel_type,
+                   CASE WHEN startNode(rel) = source
                         THEN 'outgoing' ELSE 'incoming' END AS direction
-              ORDER BY entity_id, source_id, relationship
+              ORDER BY CASE
+                         WHEN type(rel) = 'CALLS' AND startNode(rel) = source THEN 0
+                         WHEN type(rel) = 'CALLS' THEN 1
+                         WHEN type(rel) IN ['INSTANTIATES', 'USES', 'EXTENDS'] THEN 2
+                         ELSE 3
+                       END,
+                       entity_id, source_id, rel_type
               LIMIT $limit
         """
         try:
@@ -68,13 +132,7 @@ class Neo4jGraphRetriever:
                             limit=max(result_limit - len(evidence), 1),
                         )
                     )
-                    records.sort(
-                        key=lambda record: (
-                            record.get("entity_id", ""),
-                            record.get("source_id", ""),
-                            record.get("relationship", ""),
-                        )
-                    )
+                    records.sort(key=_record_priority)
                     next_frontier: list[str] = []
                     for record in records:
                         values = dict(record)
@@ -84,7 +142,7 @@ class Neo4jGraphRetriever:
                             continue
                         parent_entities, parent_relationships, parent_directions = paths[source_id]
                         entity_path = parent_entities + [entity_id]
-                        relationships = parent_relationships + [str(values["relationship"])]
+                        relationships = parent_relationships + [str(values["rel_type"])]
                         directions = parent_directions + [str(values["direction"])]
                         paths[entity_id] = (entity_path, relationships, directions)
                         visited.add(entity_id)

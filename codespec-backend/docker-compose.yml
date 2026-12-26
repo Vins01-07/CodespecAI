@@ -99,7 +99,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
       args:
-        INSTALL_EMBEDDING_DEPS: "true"
+        INSTALL_EMBEDDING_DEPS: "false"
     container_name: codespec-backend
     mem_limit: 8g
     cpus: 2.0
@@ -120,7 +120,7 @@ services:
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3.5:4b}
       OLLAMA_TIMEOUT: ${OLLAMA_TIMEOUT:-120}
       OLLAMA_TEMPERATURE: ${OLLAMA_TEMPERATURE:-0.2}
-      OLLAMA_NUM_PREDICT: ${OLLAMA_NUM_PREDICT:-1024}
+      OLLAMA_NUM_PREDICT: ${OLLAMA_NUM_PREDICT:-2048}
       OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-4096}
       OLLAMA_MAX_CONCURRENCY: ${OLLAMA_MAX_CONCURRENCY:-1}
     extra_hosts:
@@ -173,7 +173,7 @@ services:
       context: ./backend
       dockerfile: Dockerfile
       args:
-        INSTALL_EMBEDDING_DEPS: "true"
+        INSTALL_EMBEDDING_DEPS: "false"
     container_name: codespec-embedding-worker
     mem_limit: 8g
     cpus: 2.0

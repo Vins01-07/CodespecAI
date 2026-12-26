@@ -43,7 +43,9 @@ def build_rag_context_with_evidence(
             remaining -= len(heading)
 
     for item in eligible_items:
-        key = (item.file_path, item.entity_id, item.start_line, item.end_line)
+        norm_path = item.file_path.replace("\\", "/")
+        entity_key = item.entity_id or item.entity_name
+        key = (norm_path, entity_key, item.start_line, item.end_line)
         if key in seen_items:
             continue
         seen_items.add(key)
@@ -84,7 +86,16 @@ def build_rag_context_with_evidence(
     graph_evidence_to_include = (
         eligible_graph_evidence if include_graph_section else []
     )
+    seen_graph: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = set()
     for evidence in graph_evidence_to_include:
+        graph_key = (
+            tuple(evidence.path.entity_ids),
+            tuple(evidence.path.relationships),
+            tuple(evidence.path.directions),
+        )
+        if graph_key in seen_graph:
+            continue
+        seen_graph.add(graph_key)
         location = evidence.file_path or evidence.entity_id
         if evidence.line_start is not None:
             location += f":{evidence.line_start}-{evidence.line_end or evidence.line_start}"
