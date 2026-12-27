@@ -33,7 +33,9 @@ _CALLERS_QUERY_RE = re.compile(
 
 def is_call_chain_query(query: str) -> bool:
     """Return whether the query asks about function call chains or execution flow."""
-    return any(pattern.search(query) for pattern in _CALL_CHAIN_PATTERNS)
+    return any(pattern.search(query) for pattern in _CALL_CHAIN_PATTERNS) or bool(
+        _CALLERS_QUERY_RE.search(query)
+    )
 
 
 def readme_exclusion_requested(query: str) -> bool:
@@ -94,7 +96,15 @@ def filter_graph_evidence(
         calls_only = [item for item in items if _is_calls_path(item)]
         if calls_only:
             items = calls_only
-            if not _CALLERS_QUERY_RE.search(query):
+            if _CALLERS_QUERY_RE.search(query):
+                incoming_only = [
+                    item
+                    for item in items
+                    if item.path.directions
+                    and all(direction == "incoming" for direction in item.path.directions)
+                ]
+                items = incoming_only
+            else:
                 outgoing_only = [
                     item
                     for item in items

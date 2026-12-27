@@ -167,3 +167,6 @@ def test_system_prompt_is_repository_neutral_and_grounded():
     assert "directly calls" in prompt
     assert "complete execution path" in prompt
     assert "private internal reasoning" in prompt
+    assert "every distinct direct incoming caller" in prompt
+    assert "actual multi-hop incoming CALLS path" in prompt
+    assert "authority for line numbers" in prompt
