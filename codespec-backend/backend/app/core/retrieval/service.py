@@ -118,28 +118,63 @@ class HybridRetrievalService:
                 hit.point_id: rank for rank, hit in enumerate(exact_hits, start=1)
             }
 
-            seed_ids = list(
+            seed_entity_types = {"class", "function", "method", "file"}
+            exact_seed_ids = list(
                 dict.fromkeys(
                     str(hit.payload.get("entity_id"))
-                    for hit in [*exact_hits, *semantic_hits]
+                    for hit in exact_hits
                     if hit.payload.get("entity_id")
-                    and hit.payload.get("entity_type") in {"class", "function", "method", "file"}
+                    and hit.payload.get("entity_type") in seed_entity_types
                 )
             )
+            semantic_seed_ids = list(
+                dict.fromkeys(
+                    str(hit.payload.get("entity_id"))
+                    for hit in semantic_hits
+                    if hit.payload.get("entity_id")
+                    and hit.payload.get("entity_type") in seed_entity_types
+                )
+            )
+            graph_name_seed_ids: list[str] = []
             graph_symbol_lookup = getattr(self.graph_retriever, "find_entities_by_name", None)
             if query_symbols and callable(graph_symbol_lookup):
-                for entity_id in graph_symbol_lookup(repo_url, query_symbols, limit=50):
-                    if entity_id not in seed_ids:
-                        seed_ids.append(entity_id)
+                graph_name_seed_ids = [
+                    str(entity_id)
+                    for entity_id in graph_symbol_lookup(repo_url, query_symbols, limit=50)
+                    if entity_id
+                ]
+
+            authoritative_seed_ids = list(
+                dict.fromkeys([*exact_seed_ids, *graph_name_seed_ids])
+            )
+            call_chain_mode = is_call_chain_query(query)
+            allow_incoming_calls = bool(_CALLERS_QUERY_RE.search(query))
+
+            if call_chain_mode:
+                seed_ids = (
+                    authoritative_seed_ids if authoritative_seed_ids else semantic_seed_ids
+                )
+            else:
+                seed_ids = list(
+                    dict.fromkeys([*exact_seed_ids, *semantic_seed_ids, *graph_name_seed_ids])
+                )
 
             effective_graph_depth = (
                 max(graph_depth, 2)
-                if graph_depth > 0 and is_call_chain_query(query)
+                if graph_depth > 0 and call_chain_mode
                 else graph_depth
             )
             graph_evidence = self.graph_retriever.expand(
                 repo_url, seed_ids, depth=effective_graph_depth, limit=top_k * 10
             )
+            eligible_seed_set = set(seed_ids)
+            if call_chain_mode:
+                graph_evidence = [
+                    evidence
+                    for evidence in graph_evidence
+                    if evidence.path.entity_ids
+                    and evidence.path.entity_ids[0] in eligible_seed_set
+                ]
             graph_evidence = filter_graph_evidence(graph_evidence, query)
             max_graph_evidence = max(top_k * 2, 10)
             if len(graph_evidence) > max_graph_evidence:
@@ -181,8 +216,7 @@ class HybridRetrievalService:
         graph_by_entity: dict[str, list[GraphEvidence]] = defaultdict(list)
         path_info_by_entity: dict[str, tuple[int, bool]] = {}
         call_chain_depth_by_entity: dict[str, int] = {}
-        call_chain_mode = is_call_chain_query(query)
-        allow_incoming_calls = bool(_CALLERS_QUERY_RE.search(query))
+        expected_call_direction = "incoming" if allow_incoming_calls else "outgoing"
 
         for evidence in graph_evidence:
             graph_by_entity[evidence.entity_id].append(evidence)
@@ -202,9 +236,12 @@ class HybridRetrievalService:
                         prev_direct or is_direct_hop,
                     )
 
-                if call_chain_mode and (
-                    allow_incoming_calls
-                    or (directions and all(direction == "outgoing" for direction in directions))
+                if (
+                    call_chain_mode
+                    and evidence.path.entity_ids
+                    and evidence.path.entity_ids[0] in eligible_seed_set
+                    and directions
+                    and all(direction == expected_call_direction for direction in directions)
                 ):
                     for hop_idx, path_entity_id in enumerate(evidence.path.entity_ids):
                         prev_depth = call_chain_depth_by_entity.get(path_entity_id)

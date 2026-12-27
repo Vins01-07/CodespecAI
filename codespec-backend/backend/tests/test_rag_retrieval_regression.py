@@ -780,3 +780,425 @@ def test_direct_vs_transitive_calls_classification_in_multi_hop_chain(tmp_path: 
     assert abs(items_by_name["clean_article"].fusion_score - (0.5 / 62)) < 1e-9
     # run_pipeline is incoming CALLS -> has_direct_calls=False -> weight 0.5 / (60 + 1)
     assert abs(items_by_name["run_pipeline"].fusion_score - (0.5 / 61)) < 1e-9
+
+
+def test_call_chain_uses_authoritative_seeds_and_blocks_unrelated_calls_paths(tmp_path: Path):
+    paths = _write_sample_repo(tmp_path)
+    (tmp_path / "backend" / "services" / "unrelated.py").write_text(
+        "def unrelated_entry():\n    return unrelated_helper()\n\n"
+        "def unrelated_helper():\n    return 42\n",
+        encoding="utf-8",
+    )
+    paths.append(tmp_path / "backend" / "services" / "unrelated.py")
+
+    parser = PythonParser()
+    chunker = CodeChunker()
+    repo_url = "https://example.com/org/sample-repo.git"
+    all_chunks = []
+    for path in paths:
+        summary = parser.parse(path, base_dir=tmp_path)
+        all_chunks.extend(chunker.chunk_source_file(repo_url, tmp_path, summary))
+    chunks_by_entity = {c.entity_id: c for c in all_chunks}
+
+    def to_hit(chunk, score=0.0):
+        return VectorHit(
+            point_id=chunk.chunk_id,
+            score=score,
+            payload={
+                "repository_id": chunk.repository_id,
+                "file_path": chunk.file_path,
+                "entity_id": chunk.entity_id,
+                "entity_name": chunk.entity_name,
+                "entity_type": chunk.entity_type,
+                "language": chunk.language,
+                "start_line": chunk.start_line,
+                "end_line": chunk.end_line,
+                "text": chunk.text,
+            },
+        )
+
+    class UnrelatedSemanticVectorStore:
+        def search(self, repository_key, vector, top_k, score_threshold):
+            return [
+                to_hit(chunks_by_entity["backend/services/unrelated.py::unrelated_entry"], 0.99),
+                to_hit(chunks_by_entity["backend/services/unrelated.py::unrelated_helper"], 0.98),
+            ][:top_k]
+
+        def get_chunks_for_entity_names(self, repository_key, entity_names, limit=100):
+            return [
+                to_hit(c)
+                for c in all_chunks
+                if c.repository_id == repository_key and c.entity_name in entity_names
+            ][:limit]
+
+        def get_chunks_for_entities(self, repository_key, entity_ids, limit=500):
+            return [
+                to_hit(c)
+                for c in all_chunks
+                if c.repository_id == repository_key and c.entity_id in entity_ids
+            ][:limit]
+
+    class AdversarialGraph:
+        def __init__(self):
+            self.expand_calls: list[list[str]] = []
+
+        def find_entities_by_name(self, repo_url, entity_names, limit=50):
+            return [c.entity_id for c in all_chunks if c.entity_name in entity_names][:limit]
+
+        def expand(self, repo_url, seed_entity_ids, depth=1, limit=100):
+            self.expand_calls.append(list(seed_entity_ids))
+            # Even if expand returns many unrelated CALLS paths ahead of the valid path,
+            # they must not consume max_graph_evidence or enter priority tier 0.
+            noise_paths = [
+                GraphEvidence(
+                    entity_id=f"backend/services/unrelated.py::noise_{i}",
+                    entity_kind="Function",
+                    entity_name="unrelated_helper",
+                    file_path="backend/services/unrelated.py",
+                    line_start=4,
+                    line_end=5,
+                    rank=i + 1,
+                    path=RetrievalGraphPath(
+                        entity_ids=[
+                            "backend/services/unrelated.py::unrelated_entry",
+                            "backend/services/unrelated.py::unrelated_helper",
+                        ],
+                        relationships=["CALLS"],
+                        directions=["outgoing"],
+                        depth=1,
+                    ),
+                )
+                for i in range(15)
+            ]
+            # Also include an incoming CALLS path on the authoritative seed, which must not
+            # be promoted on a normal outgoing call-chain query.
+            incoming_path = GraphEvidence(
+                entity_id="backend/services/cleaner.py::clean_article",
+                entity_kind="Function",
+                entity_name="clean_article",
+                file_path="backend/services/cleaner.py",
+                line_start=1,
+                line_end=2,
+                rank=16,
+                path=RetrievalGraphPath(
+                    entity_ids=[
+                        "backend/services/pipeline.py::analyze_article",
+                        "backend/services/cleaner.py::clean_article",
+                    ],
+                    relationships=["CALLS"],
+                    directions=["incoming"],
+                    depth=1,
+                ),
+            )
+            direct_outgoing = GraphEvidence(
+                entity_id="backend/services/bias_engine.py::analyze_bias",
+                entity_kind="Function",
+                entity_name="analyze_bias",
+                file_path="backend/services/bias_engine.py",
+                line_start=3,
+                line_end=8,
+                rank=17,
+                path=RetrievalGraphPath(
+                    entity_ids=[
+                        "backend/services/pipeline.py::analyze_article",
+                        "backend/services/bias_engine.py::analyze_bias",
+                    ],
+                    relationships=["CALLS"],
+                    directions=["outgoing"],
+                    depth=1,
+                ),
+            )
+            multihop_outgoing = GraphEvidence(
+                entity_id="backend/services/bias_score.py::combine_scores",
+                entity_kind="Function",
+                entity_name="combine_scores",
+                file_path="backend/services/bias_score.py",
+                line_start=1,
+                line_end=2,
+                rank=18,
+                path=RetrievalGraphPath(
+                    entity_ids=[
+                        "backend/services/pipeline.py::analyze_article",
+                        "backend/services/bias_engine.py::analyze_bias",
+                        "backend/services/bias_score.py::combine_scores",
+                    ],
+                    relationships=["CALLS", "CALLS"],
+                    directions=["outgoing", "outgoing"],
+                    depth=2,
+                ),
+            )
+            return [*noise_paths, incoming_path, direct_outgoing, multihop_outgoing]
+
+    class FakeEmbedding:
+        def embed_texts(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    graph = AdversarialGraph()
+    service = HybridRetrievalService(FakeEmbedding(), UnrelatedSemanticVectorStore(), graph)
+
+    res = service.search(
+        repo_url,
+        "Trace the call chain of analyze_article",
+        top_k=4,
+        graph_depth=2,
+    )
+
+    assert graph.expand_calls == [["backend/services/pipeline.py::analyze_article"]]
+    assert [item.entity_name for item in res.items[:3]] == [
+        "analyze_article",
+        "analyze_bias",
+        "combine_scores",
+    ]
+    assert all(
+        ev.path.entity_ids[0] == "backend/services/pipeline.py::analyze_article"
+        and all(direction == "outgoing" for direction in ev.path.directions)
+        for ev in res.graph_evidence
+    )
+
+
+def test_caller_query_prioritizes_incoming_calls_paths(tmp_path: Path):
+    paths = _write_sample_repo(tmp_path)
+    parser = PythonParser()
+    chunker = CodeChunker()
+    repo_url = "https://example.com/org/sample-repo.git"
+    all_chunks = []
+    for path in paths:
+        summary = parser.parse(path, base_dir=tmp_path)
+        all_chunks.extend(chunker.chunk_source_file(repo_url, tmp_path, summary))
+    chunks_by_entity = {c.entity_id: c for c in all_chunks}
+
+    def to_hit(chunk, score=0.0):
+        return VectorHit(
+            point_id=chunk.chunk_id,
+            score=score,
+            payload={
+                "repository_id": chunk.repository_id,
+                "file_path": chunk.file_path,
+                "entity_id": chunk.entity_id,
+                "entity_name": chunk.entity_name,
+                "entity_type": chunk.entity_type,
+                "language": chunk.language,
+                "start_line": chunk.start_line,
+                "end_line": chunk.end_line,
+                "text": chunk.text,
+            },
+        )
+
+    class CallerVectorStore:
+        def search(self, repository_key, vector, top_k, score_threshold):
+            return [
+                to_hit(chunks_by_entity["backend/services/cleaner.py::clean_article"], 0.99),
+            ][:top_k]
+
+        def get_chunks_for_entity_names(self, repository_key, entity_names, limit=100):
+            return [
+                to_hit(c)
+                for c in all_chunks
+                if c.repository_id == repository_key and c.entity_name in entity_names
+            ][:limit]
+
+        def get_chunks_for_entities(self, repository_key, entity_ids, limit=500):
+            return [
+                to_hit(c)
+                for c in all_chunks
+                if c.repository_id == repository_key and c.entity_id in entity_ids
+            ][:limit]
+
+    class CallerGraph:
+        def find_entities_by_name(self, repo_url, entity_names, limit=50):
+            return [c.entity_id for c in all_chunks if c.entity_name in entity_names][:limit]
+
+        def expand(self, repo_url, seed_entity_ids, depth=1, limit=100):
+            assert depth >= 2
+            assert seed_entity_ids == ["backend/services/bias_engine.py::analyze_bias"]
+            return [
+                GraphEvidence(
+                    entity_id="backend/services/bias_score.py::combine_scores",
+                    entity_kind="Function",
+                    entity_name="combine_scores",
+                    file_path="backend/services/bias_score.py",
+                    line_start=1,
+                    line_end=2,
+                    rank=1,
+                    path=RetrievalGraphPath(
+                        entity_ids=[
+                            "backend/services/bias_engine.py::analyze_bias",
+                            "backend/services/bias_score.py::combine_scores",
+                        ],
+                        relationships=["CALLS"],
+                        directions=["outgoing"],
+                        depth=1,
+                    ),
+                ),
+                GraphEvidence(
+                    entity_id="backend/services/pipeline.py::analyze_article",
+                    entity_kind="Function",
+                    entity_name="analyze_article",
+                    file_path="backend/services/pipeline.py",
+                    line_start=4,
+                    line_end=6,
+                    rank=2,
+                    path=RetrievalGraphPath(
+                        entity_ids=[
+                            "backend/services/bias_engine.py::analyze_bias",
+                            "backend/services/pipeline.py::analyze_article",
+                        ],
+                        relationships=["CALLS"],
+                        directions=["incoming"],
+                        depth=1,
+                    ),
+                ),
+            ]
+
+    class FakeEmbedding:
+        def embed_texts(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    query = "Who calls analyze_bias?"
+    assert is_call_chain_query(query)
+
+    service = HybridRetrievalService(FakeEmbedding(), CallerVectorStore(), CallerGraph())
+    res = service.search(repo_url, query, top_k=3, graph_depth=1)
+
+    assert [item.entity_name for item in res.items[:2]] == ["analyze_bias", "analyze_article"]
+    assert len(res.graph_evidence) == 1
+    assert res.graph_evidence[0].path.directions == ["incoming"]
+    assert res.graph_evidence[0].entity_name == "analyze_article"
+
+
+def test_call_chain_falls_back_to_semantic_seeds_and_semantic_results_when_no_exact_seed(
+    tmp_path: Path,
+):
+    paths = _write_sample_repo(tmp_path)
+    parser = PythonParser()
+    chunker = CodeChunker()
+    repo_url = "https://example.com/org/sample-repo.git"
+    all_chunks = []
+    for path in paths:
+        summary = parser.parse(path, base_dir=tmp_path)
+        all_chunks.extend(chunker.chunk_source_file(repo_url, tmp_path, summary))
+    chunks_by_entity = {c.entity_id: c for c in all_chunks}
+
+    def to_hit(chunk, score=0.0):
+        return VectorHit(
+            point_id=chunk.chunk_id,
+            score=score,
+            payload={
+                "repository_id": chunk.repository_id,
+                "file_path": chunk.file_path,
+                "entity_id": chunk.entity_id,
+                "entity_name": chunk.entity_name,
+                "entity_type": chunk.entity_type,
+                "language": chunk.language,
+                "start_line": chunk.start_line,
+                "end_line": chunk.end_line,
+                "text": chunk.text,
+            },
+        )
+
+    class SemanticOnlyVectorStore:
+        def search(self, repository_key, vector, top_k, score_threshold):
+            return [
+                to_hit(chunks_by_entity["backend/services/pipeline.py::analyze_article"], 0.95),
+            ][:top_k]
+
+        def get_chunks_for_entity_names(self, repository_key, entity_names, limit=100):
+            return []
+
+        def get_chunks_for_entities(self, repository_key, entity_ids, limit=500):
+            return [
+                to_hit(c)
+                for c in all_chunks
+                if c.repository_id == repository_key and c.entity_id in entity_ids
+            ][:limit]
+
+    class FallbackGraph:
+        def __init__(self, return_evidence: bool):
+            self.return_evidence = return_evidence
+            self.expand_calls: list[list[str]] = []
+
+        def find_entities_by_name(self, repo_url, entity_names, limit=50):
+            return []
+
+        def expand(self, repo_url, seed_entity_ids, depth=1, limit=100):
+            self.expand_calls.append(list(seed_entity_ids))
+            if not self.return_evidence:
+                return []
+            return [
+                GraphEvidence(
+                    entity_id="backend/services/bias_engine.py::analyze_bias",
+                    entity_kind="Function",
+                    entity_name="analyze_bias",
+                    file_path="backend/services/bias_engine.py",
+                    line_start=3,
+                    line_end=8,
+                    rank=1,
+                    path=RetrievalGraphPath(
+                        entity_ids=[
+                            "backend/services/pipeline.py::analyze_article",
+                            "backend/services/bias_engine.py::analyze_bias",
+                        ],
+                        relationships=["CALLS"],
+                        directions=["outgoing"],
+                        depth=1,
+                    ),
+                )
+            ]
+
+    class FakeEmbedding:
+        def embed_texts(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    # 1. No exact/name seed -> semantic seed used for expansion
+    graph_with_evidence = FallbackGraph(return_evidence=True)
+    service_with_evidence = HybridRetrievalService(
+        FakeEmbedding(), SemanticOnlyVectorStore(), graph_with_evidence
+    )
+    res_with_evidence = service_with_evidence.search(
+        repo_url,
+        "Trace the execution flow",
+        top_k=3,
+        graph_depth=2,
+    )
+    assert graph_with_evidence.expand_calls == [["backend/services/pipeline.py::analyze_article"]]
+    assert [item.entity_name for item in res_with_evidence.items[:2]] == [
+        "analyze_article",
+        "analyze_bias",
+    ]
+
+    # 2. No graph evidence available -> semantic results still returned
+    graph_empty = FallbackGraph(return_evidence=False)
+    service_empty = HybridRetrievalService(FakeEmbedding(), SemanticOnlyVectorStore(), graph_empty)
+    res_empty = service_empty.search(
+        repo_url,
+        "Trace the execution flow",
+        top_k=3,
+        graph_depth=2,
+    )
+    assert [item.entity_name for item in res_empty.items] == ["analyze_article"]
+    assert res_empty.graph_evidence == []
+
+
+def test_caller_query_with_only_outgoing_calls_returns_no_graph_evidence():
+    outgoing_only = [
+        GraphEvidence(
+            entity_id="backend/services/bias_score.py::combine_scores",
+            entity_kind="Function",
+            entity_name="combine_scores",
+            file_path="backend/services/bias_score.py",
+            line_start=1,
+            line_end=2,
+            rank=1,
+            path=RetrievalGraphPath(
+                entity_ids=[
+                    "backend/services/bias_engine.py::analyze_bias",
+                    "backend/services/bias_score.py::combine_scores",
+                ],
+                relationships=["CALLS"],
+                directions=["outgoing"],
+                depth=1,
+            ),
+        )
+    ]
+
+    assert filter_graph_evidence(outgoing_only, "Who calls analyze_bias?") == []
