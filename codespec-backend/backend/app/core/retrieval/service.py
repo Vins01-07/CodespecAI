@@ -168,12 +168,16 @@ class HybridRetrievalService:
                 repo_url, seed_ids, depth=effective_graph_depth, limit=top_k * 10
             )
             eligible_seed_set = set(seed_ids)
+
+            def _matches_seed(evidence: GraphEvidence) -> bool:
+                return bool(
+                    evidence.path.entity_ids
+                    and evidence.path.entity_ids[0] in eligible_seed_set
+                )
+
             if call_chain_mode:
                 graph_evidence = [
-                    evidence
-                    for evidence in graph_evidence
-                    if evidence.path.entity_ids
-                    and evidence.path.entity_ids[0] in eligible_seed_set
+                    evidence for evidence in graph_evidence if _matches_seed(evidence)
                 ]
             graph_evidence = filter_graph_evidence(graph_evidence, query)
             max_graph_evidence = max(top_k * 2, 10)
@@ -238,8 +242,7 @@ class HybridRetrievalService:
 
                 if (
                     call_chain_mode
-                    and evidence.path.entity_ids
-                    and evidence.path.entity_ids[0] in eligible_seed_set
+                    and _matches_seed(evidence)
                     and directions
                     and all(direction == expected_call_direction for direction in directions)
                 ):

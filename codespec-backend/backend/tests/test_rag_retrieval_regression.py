@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.api.deps import get_hybrid_retrieval_service, get_ollama_provider
@@ -15,7 +16,11 @@ from app.core.llm.prompts import CODESPEC_SYSTEM_PROMPT
 from app.core.parser.python_parser import PythonParser
 from app.core.repository_identity import repository_id
 from app.core.retrieval.context import build_rag_context_with_evidence
-from app.core.retrieval.filtering import filter_graph_evidence, is_call_chain_query
+from app.core.retrieval.filtering import (
+    _CALLERS_QUERY_RE,
+    filter_graph_evidence,
+    is_call_chain_query,
+)
 from app.core.retrieval.graph import Neo4jGraphRetriever
 from app.core.retrieval.service import HybridRetrievalService
 from app.core.retrieval.symbols import extract_query_symbols
@@ -1064,6 +1069,10 @@ def test_caller_query_prioritizes_incoming_calls_paths(tmp_path: Path):
     assert len(res.graph_evidence) == 1
     assert res.graph_evidence[0].path.directions == ["incoming"]
     assert res.graph_evidence[0].entity_name == "analyze_article"
+    assert res.graph_evidence[0].path.entity_ids == [
+        "backend/services/bias_engine.py::analyze_bias",
+        "backend/services/pipeline.py::analyze_article",
+    ]
 
 
 def test_call_chain_falls_back_to_semantic_seeds_and_semantic_results_when_no_exact_seed(
@@ -1202,3 +1211,307 @@ def test_caller_query_with_only_outgoing_calls_returns_no_graph_evidence():
     ]
 
     assert filter_graph_evidence(outgoing_only, "Who calls analyze_bias?") == []
+
+
+def test_caller_query_retains_multi_hop_incoming_path_and_blocks_leak_to_outgoing(
+    tmp_path: Path,
+):
+    paths = _write_sample_repo(tmp_path)
+    parser = PythonParser()
+    chunker = CodeChunker()
+    repo_url = "https://example.com/org/sample-repo.git"
+    all_chunks = []
+    for path in paths:
+        summary = parser.parse(path, base_dir=tmp_path)
+        all_chunks.extend(chunker.chunk_source_file(repo_url, tmp_path, summary))
+    chunks_by_entity = {c.entity_id: c for c in all_chunks}
+
+    def to_hit(chunk, score=0.0):
+        return VectorHit(
+            point_id=chunk.chunk_id,
+            score=score,
+            payload={
+                "repository_id": chunk.repository_id,
+                "file_path": chunk.file_path,
+                "entity_id": chunk.entity_id,
+                "entity_name": chunk.entity_name,
+                "entity_type": chunk.entity_type,
+                "language": chunk.language,
+                "start_line": chunk.start_line,
+                "end_line": chunk.end_line,
+                "text": chunk.text,
+            },
+        )
+
+    class MultiHopVectorStore:
+        def search(self, repository_key, vector, top_k, score_threshold):
+            return [
+                to_hit(chunks_by_entity["backend/services/cleaner.py::clean_article"], 0.99),
+            ][:top_k]
+
+        def get_chunks_for_entity_names(self, repository_key, entity_names, limit=100):
+            return [
+                to_hit(c)
+                for c in all_chunks
+                if c.repository_id == repository_key and c.entity_name in entity_names
+            ][:limit]
+
+        def get_chunks_for_entities(self, repository_key, entity_ids, limit=500):
+            return [
+                to_hit(c)
+                for c in all_chunks
+                if c.repository_id == repository_key and c.entity_id in entity_ids
+            ][:limit]
+
+    incoming_multi_hop = GraphEvidence(
+        entity_id="backend/services/compare.py::compare_two_articles",
+        entity_kind="Function",
+        entity_name="compare_two_articles",
+        file_path="backend/services/compare.py",
+        line_start=10,
+        line_end=15,
+        rank=1,
+        path=RetrievalGraphPath(
+            entity_ids=[
+                "backend/services/bias_engine.py::analyze_bias",
+                "backend/services/compare.py::compare_articles",
+                "backend/services/compare.py::compare_two_articles",
+            ],
+            relationships=["CALLS", "CALLS"],
+            directions=["incoming", "incoming"],
+            depth=2,
+        ),
+    )
+    empty_path_evidence = GraphEvidence(
+        entity_id="backend/services/bias_engine.py::analyze_bias",
+        entity_kind="Function",
+        entity_name="analyze_bias",
+        file_path="backend/services/bias_engine.py",
+        line_start=3,
+        line_end=8,
+        rank=2,
+        path=RetrievalGraphPath(
+            entity_ids=[],
+            relationships=[],
+            directions=[],
+            depth=1,
+        ),
+    )
+
+    outgoing_evidence = GraphEvidence(
+        entity_id="backend/services/bias_score.py::combine_scores",
+        entity_kind="Function",
+        entity_name="combine_scores",
+        file_path="backend/services/bias_score.py",
+        line_start=1,
+        line_end=2,
+        rank=3,
+        path=RetrievalGraphPath(
+            entity_ids=[
+                "backend/services/bias_engine.py::analyze_bias",
+                "backend/services/bias_score.py::combine_scores",
+            ],
+            relationships=["CALLS"],
+            directions=["outgoing"],
+            depth=1,
+        ),
+    )
+
+    class MultiHopGraph:
+        def find_entities_by_name(self, repo_url, entity_names, limit=50):
+            return [c.entity_id for c in all_chunks if c.entity_name in entity_names][:limit]
+
+        def expand(self, repo_url, seed_entity_ids, depth=1, limit=100):
+            return [incoming_multi_hop, empty_path_evidence, outgoing_evidence]
+
+    class FakeEmbedding:
+        def embed_texts(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    service = HybridRetrievalService(FakeEmbedding(), MultiHopVectorStore(), MultiHopGraph())
+
+    caller_res = service.search(repo_url, "Who calls analyze_bias?", top_k=3, graph_depth=2)
+    assert len(caller_res.graph_evidence) == 1
+    assert caller_res.graph_evidence[0].path.entity_ids == [
+        "backend/services/bias_engine.py::analyze_bias",
+        "backend/services/compare.py::compare_articles",
+        "backend/services/compare.py::compare_two_articles",
+    ]
+    assert caller_res.graph_evidence[0].path.relationships == ["CALLS", "CALLS"]
+    assert caller_res.graph_evidence[0].path.directions == ["incoming", "incoming"]
+
+    outgoing_res = service.search(repo_url, "Trace analyze_bias execution flow", top_k=3, graph_depth=2)
+    assert len(outgoing_res.graph_evidence) == 1
+    assert outgoing_res.graph_evidence[0].path.directions == ["outgoing"]
+    assert outgoing_res.graph_evidence[0].entity_id == "backend/services/bias_score.py::combine_scores"
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "Who calls analyze_bias?",
+        "Who directly calls analyze_bias?",
+        "Who directly and indirectly calls analyze_bias?",
+        "Who directly and indirectly calls analyze_bias? Show complete CALLS paths.",
+        "What calls this function?",
+        "Who are the callers of this function?",
+        "What is this function called by?",
+    ],
+)
+def test_caller_query_detection_with_intervening_modifiers(query: str):
+    assert _CALLERS_QUERY_RE.search(query) is not None
+    assert is_call_chain_query(query) is True
+
+
+def test_modified_caller_query_excludes_semantic_seeds_and_outgoing_paths(tmp_path: Path):
+    paths = _write_sample_repo(tmp_path)
+    parser = PythonParser()
+    chunker = CodeChunker()
+    repo_url = "https://example.com/org/sample-repo.git"
+    all_chunks = []
+    for path in paths:
+        summary = parser.parse(path, base_dir=tmp_path)
+        all_chunks.extend(chunker.chunk_source_file(repo_url, tmp_path, summary))
+    chunks_by_entity = {c.entity_id: c for c in all_chunks}
+
+    def to_hit(chunk, score=0.0):
+        return VectorHit(
+            point_id=chunk.chunk_id,
+            score=score,
+            payload={
+                "repository_id": chunk.repository_id,
+                "file_path": chunk.file_path,
+                "entity_id": chunk.entity_id,
+                "entity_name": chunk.entity_name,
+                "entity_type": chunk.entity_type,
+                "language": chunk.language,
+                "start_line": chunk.start_line,
+                "end_line": chunk.end_line,
+                "text": chunk.text,
+            },
+        )
+
+    class ModifiedCallerVectorStore:
+        def search(self, repository_key, vector, top_k, score_threshold):
+            # Semantic search returns analyze_article, which must not leak into caller seed_ids
+            return [
+                to_hit(chunks_by_entity["backend/services/pipeline.py::analyze_article"], 0.99),
+            ][:top_k]
+
+        def get_chunks_for_entity_names(self, repository_key, entity_names, limit=100):
+            return [
+                to_hit(c)
+                for c in all_chunks
+                if c.repository_id == repository_key and c.entity_name in entity_names
+            ][:limit]
+
+        def get_chunks_for_entities(self, repository_key, entity_ids, limit=500):
+            return [
+                to_hit(c)
+                for c in all_chunks
+                if c.repository_id == repository_key and c.entity_id in entity_ids
+            ][:limit]
+
+    outgoing_paths = [
+        GraphEvidence(
+            entity_id=f"backend/services/out_{idx}.py::helper_{idx}",
+            entity_kind="Function",
+            entity_name=f"helper_{idx}",
+            file_path=f"backend/services/out_{idx}.py",
+            line_start=1,
+            line_end=2,
+            rank=idx + 1,
+            path=RetrievalGraphPath(
+                entity_ids=[
+                    "backend/services/bias_engine.py::analyze_bias",
+                    f"backend/services/out_{idx}.py::helper_{idx}",
+                ],
+                relationships=["CALLS"],
+                directions=["outgoing"],
+                depth=1,
+            ),
+        )
+        for idx in range(13)
+    ]
+    incoming_direct = GraphEvidence(
+        entity_id="backend/services/pipeline.py::analyze_article",
+        entity_kind="Function",
+        entity_name="analyze_article",
+        file_path="backend/services/pipeline.py",
+        line_start=4,
+        line_end=6,
+        rank=14,
+        path=RetrievalGraphPath(
+            entity_ids=[
+                "backend/services/bias_engine.py::analyze_bias",
+                "backend/services/pipeline.py::analyze_article",
+            ],
+            relationships=["CALLS"],
+            directions=["incoming"],
+            depth=1,
+        ),
+    )
+    incoming_multi_hop = GraphEvidence(
+        entity_id="backend/services/compare.py::compare_two_articles",
+        entity_kind="Function",
+        entity_name="compare_two_articles",
+        file_path="backend/services/compare.py",
+        line_start=10,
+        line_end=15,
+        rank=15,
+        path=RetrievalGraphPath(
+            entity_ids=[
+                "backend/services/bias_engine.py::analyze_bias",
+                "backend/services/compare.py::compare_articles",
+                "backend/services/compare.py::compare_two_articles",
+            ],
+            relationships=["CALLS", "CALLS"],
+            directions=["incoming", "incoming"],
+            depth=2,
+        ),
+    )
+
+    class ModifiedCallerGraph:
+        def __init__(self):
+            self.expand_seeds: list[list[str]] = []
+
+        def find_entities_by_name(self, repo_url, entity_names, limit=50):
+            return [c.entity_id for c in all_chunks if c.entity_name in entity_names][:limit]
+
+        def expand(self, repo_url, seed_entity_ids, depth=1, limit=100):
+            self.expand_seeds.append(list(seed_entity_ids))
+            return [*outgoing_paths, incoming_direct, incoming_multi_hop]
+
+    class FakeEmbedding:
+        def embed_texts(self, texts):
+            return [[1.0, 0.0] for _ in texts]
+
+    graph = ModifiedCallerGraph()
+    service = HybridRetrievalService(FakeEmbedding(), ModifiedCallerVectorStore(), graph)
+
+    query = "Who directly and indirectly calls analyze_bias? Show complete CALLS paths."
+    res = service.search(repo_url, query, top_k=6, graph_depth=2)
+
+    assert graph.expand_seeds == [["backend/services/bias_engine.py::analyze_bias"]]
+    assert len(res.graph_evidence) == 2
+    assert all(
+        ev.path.directions and all(d == "incoming" for d in ev.path.directions)
+        for ev in res.graph_evidence
+    )
+    assert [ev.path.entity_ids for ev in res.graph_evidence] == [
+        [
+            "backend/services/bias_engine.py::analyze_bias",
+            "backend/services/pipeline.py::analyze_article",
+        ],
+        [
+            "backend/services/bias_engine.py::analyze_bias",
+            "backend/services/compare.py::compare_articles",
+            "backend/services/compare.py::compare_two_articles",
+        ],
+    ]
+
+    outgoing_res = service.search(repo_url, "Trace analyze_bias execution flow", top_k=6, graph_depth=2)
+    assert len(outgoing_res.graph_evidence) == 12
+    assert all(
+        ev.path.directions == ["outgoing"] for ev in outgoing_res.graph_evidence
+    )

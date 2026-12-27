@@ -401,3 +401,133 @@ def test_truncated_flag_only_true_when_results_exceed_limit():
     )
     assert overflow_result.truncated is True
     assert len(overflow_result.direct_dependencies) == 2
+
+
+def test_direct_caller_entity_path_order():
+    repo_url = "https://example.test/app"
+    target = "backend/services/bias_engine.py::analyze_bias"
+    caller = "backend/routers/analyze.py::analyze_article"
+    nodes = [
+        {"kind": "Function", "repo_url": repo_url, "id": target, "name": "analyze_bias", "file_path": "backend/services/bias_engine.py"},
+        {"kind": "Function", "repo_url": repo_url, "id": caller, "name": "analyze_article", "file_path": "backend/routers/analyze.py"},
+    ]
+    edges = [
+        (repo_url, caller, "CALLS", target),
+    ]
+
+    session = FakeGraphSession(nodes=nodes, edges=edges)
+    result = ImpactService(lambda: session).analyze(repo_url, "function", target)
+
+    assert len(result.affected_dependents) == 1
+    entry = result.affected_dependents[0]
+    assert entry.entity.id == caller
+    assert entry.entity_path == [caller, target]
+    assert entry.relationship_path == ["CALLS"]
+    assert entry.depth == 1
+
+
+def test_multi_hop_caller_reverses_entity_and_relationship_paths():
+    repo_url = "https://example.test/app"
+    target = "src/core.py::target"
+    middle = "src/service.py::middle"
+    upstream = "src/router.py::upstream"
+    nodes = [
+        {"kind": "Function", "repo_url": repo_url, "id": target, "name": "target", "file_path": "src/core.py"},
+        {"kind": "Function", "repo_url": repo_url, "id": middle, "name": "middle", "file_path": "src/service.py"},
+        {"kind": "Function", "repo_url": repo_url, "id": upstream, "name": "upstream", "file_path": "src/router.py"},
+    ]
+    edges = [
+        (repo_url, upstream, "USES", middle),
+        (repo_url, middle, "CALLS", target),
+    ]
+
+    session = FakeGraphSession(nodes=nodes, edges=edges)
+    result = ImpactService(lambda: session).analyze(repo_url, "function", target)
+
+    by_id = {entry.entity.id: entry for entry in result.affected_dependents}
+    assert set(by_id) == {middle, upstream}
+    assert by_id[middle].entity_path == [middle, target]
+    assert by_id[middle].relationship_path == ["CALLS"]
+    assert by_id[middle].depth == 1
+
+    assert by_id[upstream].entity_path == [upstream, middle, target]
+    assert by_id[upstream].relationship_path == ["USES", "CALLS"]
+    assert by_id[upstream].depth == 2
+
+
+def test_outgoing_dependency_path_and_relationships_unchanged():
+    repo_url = "https://example.test/app"
+    target = "src/core.py::target"
+    dependency = "src/helper.py::dependency"
+    leaf = "src/db.py::leaf"
+    nodes = [
+        {"kind": "Function", "repo_url": repo_url, "id": target, "name": "target", "file_path": "src/core.py"},
+        {"kind": "Function", "repo_url": repo_url, "id": dependency, "name": "dependency", "file_path": "src/helper.py"},
+        {"kind": "Function", "repo_url": repo_url, "id": leaf, "name": "leaf", "file_path": "src/db.py"},
+    ]
+    edges = [
+        (repo_url, target, "CALLS", dependency),
+        (repo_url, dependency, "USES", leaf),
+    ]
+
+    session = FakeGraphSession(nodes=nodes, edges=edges)
+    result = ImpactService(lambda: session).analyze(repo_url, "function", target)
+
+    assert len(result.direct_dependencies) == 1
+    direct = result.direct_dependencies[0]
+    assert direct.entity.id == dependency
+    assert direct.entity_path == [target, dependency]
+    assert direct.relationship_path == ["CALLS"]
+    assert direct.depth == 1
+
+    assert len(result.transitive_dependencies) == 1
+    transitive = result.transitive_dependencies[0]
+    assert transitive.entity.id == leaf
+    assert transitive.entity_path == [target, dependency, leaf]
+    assert transitive.relationship_path == ["CALLS", "USES"]
+    assert transitive.depth == 2
+
+
+def test_caller_classification_and_truncation_unchanged():
+    repo_url = "https://example.test/app"
+    target = "src/core.py::target"
+    direct_caller = "src/service.py::direct_caller"
+    transitive_caller = "src/router.py::transitive_caller"
+    nodes = [
+        {"kind": "Function", "repo_url": repo_url, "id": target, "name": "target", "file_path": "src/core.py"},
+        {"kind": "Function", "repo_url": repo_url, "id": direct_caller, "name": "direct_caller", "file_path": "src/service.py"},
+        {"kind": "Function", "repo_url": repo_url, "id": transitive_caller, "name": "transitive_caller", "file_path": "src/router.py"},
+    ]
+    edges = [
+        (repo_url, direct_caller, "CALLS", target),
+        (repo_url, transitive_caller, "USES", direct_caller),
+    ]
+
+    full_session = FakeGraphSession(nodes=nodes, edges=edges)
+    full_result = ImpactService(lambda: full_session).analyze(
+        repo_url, "function", target, limit=2
+    )
+    assert full_result.truncated is False
+    assert [e.entity.id for e in full_result.affected_dependents] == [
+        direct_caller,
+        transitive_caller,
+    ]
+    assert full_result.affected_dependents[0].depth == 1
+    assert full_result.affected_dependents[1].depth == 2
+
+    incoming_records = [
+        make_record([target, direct_caller], ["CALLS"], 1),
+        make_record([target, direct_caller, transitive_caller], ["CALLS", "USES"], 2),
+    ]
+    direct_entries, transitive_entries, _ = ImpactService._entries_from_records(
+        incoming_records, target, incoming=True
+    )
+    assert [e.entity.id for e in direct_entries] == [direct_caller]
+    assert [e.entity.id for e in transitive_entries] == [transitive_caller]
+
+    truncated_session = FakeGraphSession(nodes=nodes, edges=edges)
+    truncated_result = ImpactService(lambda: truncated_session).analyze(
+        repo_url, "function", target, limit=1
+    )
+    assert truncated_result.truncated is True
+    assert [e.entity.id for e in truncated_result.affected_dependents] == [direct_caller]

@@ -26,7 +26,7 @@ _CALL_CHAIN_PATTERNS = (
 )
 
 _CALLERS_QUERY_RE = re.compile(
-    r"\b(?:who\s+calls|what\s+calls|callers?\s+of|called\s+by)\b",
+    r"\b(?:(?:who|what)\s+(?:[\w-]+\s+){0,4}calls?|callers?\s+of|called\s+by)\b",
     re.I,
 )
 

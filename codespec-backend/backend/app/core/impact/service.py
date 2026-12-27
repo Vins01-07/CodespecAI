@@ -140,7 +140,9 @@ class ImpactService:
             dependency_records[:result_limit], root.id
         )
         affected_direct, affected_transitive, entry_affected_truncated = (
-            self._entries_from_records(dependent_records[:result_limit], root.id)
+            self._entries_from_records(
+                dependent_records[:result_limit], root.id, incoming=True
+            )
         )
         affected = affected_direct + affected_transitive
 
@@ -244,7 +246,7 @@ class ImpactService:
 
     @classmethod
     def _entries_from_records(
-        cls, records: list[Any], root_id: str
+        cls, records: list[Any], root_id: str, incoming: bool = False
     ) -> tuple[list[ImpactEntry], list[ImpactEntry], bool]:
         unique: dict[str, ImpactEntry] = {}
         truncated = False
@@ -255,11 +257,17 @@ class ImpactService:
             if target is None:
                 continue
 
+            relationship_path = list(values.get("relationships", []))
+            entity_path = [entity.id for entity in entities]
+            if incoming:
+                relationship_path.reverse()
+                entity_path.reverse()
+
             entry = ImpactEntry(
                 entity=target,
                 depth=int(values.get("depth", max(len(entities) - 1, 1))),
-                relationship_path=list(values.get("relationships", [])),
-                entity_path=[entity.id for entity in entities],
+                relationship_path=relationship_path,
+                entity_path=entity_path,
             )
             previous = unique.get(target.id)
             if previous is None or entry.depth < previous.depth:
