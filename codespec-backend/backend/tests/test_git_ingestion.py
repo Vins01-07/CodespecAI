@@ -41,7 +41,7 @@ def fake_git_remote(tmp_path: Path):
 
 def test_git_fetcher_new_clone_with_branch(fake_git_remote: Path, tmp_path: Path):
     workspace = tmp_path / "workspace"
-    fetcher = GitFetcher(workspace=workspace)
+    fetcher = GitFetcher(workspace=workspace, allow_local=True)
 
     dest = fetcher.fetch(str(fake_git_remote), branch="backend")
     assert dest.exists()
@@ -58,7 +58,7 @@ def test_git_fetcher_new_clone_with_branch(fake_git_remote: Path, tmp_path: Path
 
 def test_git_fetcher_existing_clone_switch_branch(fake_git_remote: Path, tmp_path: Path):
     workspace = tmp_path / "workspace"
-    fetcher = GitFetcher(workspace=workspace)
+    fetcher = GitFetcher(workspace=workspace, allow_local=True)
 
     # 1. First fetch 'main' branch
     dest = fetcher.fetch(str(fake_git_remote), branch="main")
@@ -91,7 +91,7 @@ def test_git_fetcher_existing_clone_switch_branch(fake_git_remote: Path, tmp_pat
 
 def test_git_fetcher_missing_branch_raises_value_error(fake_git_remote: Path, tmp_path: Path):
     workspace = tmp_path / "workspace"
-    fetcher = GitFetcher(workspace=workspace)
+    fetcher = GitFetcher(workspace=workspace, allow_local=True)
 
     with pytest.raises(ValueError, match="Branch 'nonexistent' not found in remote repository"):
         fetcher.fetch(str(fake_git_remote), branch="nonexistent")
@@ -99,7 +99,7 @@ def test_git_fetcher_missing_branch_raises_value_error(fake_git_remote: Path, tm
 
 def test_empty_repository_ingestion_rejected(fake_git_remote: Path, tmp_path: Path):
     workspace = tmp_path / "workspace"
-    fetcher = GitFetcher(workspace=workspace)
+    fetcher = GitFetcher(workspace=workspace, allow_local=True)
 
     # Fetching 'main' (which only has README.md)
     dest = fetcher.fetch(str(fake_git_remote), branch="main")
@@ -117,6 +117,7 @@ def test_empty_repository_ingestion_rejected(fake_git_remote: Path, tmp_path: Pa
 def test_ingest_git_repo_fails_immediately_on_empty_repo(fake_git_remote: Path, monkeypatch, tmp_path: Path):
     workspace = tmp_path / "workspace"
     monkeypatch.setattr(tasks.settings, "REPO_WORKSPACE_DIR", str(workspace))
+    monkeypatch.setattr(tasks.settings, "ALLOW_LOCAL_GIT_REPOS", True)
 
     res = tasks.ingest_git_repo.apply(args=[str(fake_git_remote)], kwargs={"branch": "main"})
     assert res.status == "FAILURE"

@@ -71,6 +71,17 @@ class OllamaChatProvider:
             transport=transport,
         )
 
+    async def health(self, timeout: float = 2.0) -> bool:
+        """Check whether the Ollama server is reachable within a short timeout."""
+        try:
+            response = await self._client.get(
+                f"{self.base_url}/api/tags",
+                timeout=min(timeout, self.timeout),
+            )
+            return response.status_code == 200
+        except Exception:
+            return False
+
     async def generate(self, system_prompt: str, user_prompt: str) -> str:
         result = await self.generate_result(system_prompt, user_prompt)
         if result.complete is False:

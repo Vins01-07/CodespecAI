@@ -4,13 +4,37 @@ Celery application factory for CodeSpec AI.
 Broker  : Redis  (REDIS_URL from settings)
 Backend : Redis  (same URL, different DB index)
 """
+from urllib.parse import urlsplit, urlunsplit
+
 from celery import Celery
 from app.config import settings
+
+
+def derive_celery_result_backend(
+    redis_url: str,
+    explicit_backend: str | None = None,
+) -> str:
+    """Return CELERY_RESULT_BACKEND when set, or derive a separate Redis DB via urllib.parse."""
+    if explicit_backend and explicit_backend.strip():
+        return explicit_backend.strip()
+    parts = urlsplit(redis_url)
+    raw_db = parts.path.lstrip("/")
+    if not raw_db or raw_db == "0":
+        target_db = "1"
+    elif raw_db.isdigit():
+        target_db = str(int(raw_db) + 1)
+    else:
+        target_db = "1"
+    return urlunsplit((parts.scheme, parts.netloc, f"/{target_db}", parts.query, parts.fragment))
+
 
 celery_app = Celery(
     "codespec",
     broker=settings.REDIS_URL,
-    backend=settings.REDIS_URL.replace("/0", "/1"),  # separate DB for results
+    backend=derive_celery_result_backend(
+        settings.REDIS_URL,
+        settings.CELERY_RESULT_BACKEND,
+    ),
     include=["app.workers.tasks"],
 )
 

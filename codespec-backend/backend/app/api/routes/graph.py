@@ -7,12 +7,15 @@ GET /graph/{repo_url}/file/{path}    — sub-graph for a single file
 """
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from urllib.parse import unquote
 
 from app.api.deps import get_graph_builder
 from app.core.graph.builder import GraphBuilder
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/graph", tags=["graph"])
 
 
@@ -40,9 +43,10 @@ async def get_nodes(
     try:
         return builder.get_repo_nodes(url, skip=skip, limit=limit)
     except Exception as exc:
+        logger.exception("Failed to fetch graph nodes")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
+            detail="Graph database is temporarily unavailable",
         ) from exc
 
 
@@ -61,9 +65,10 @@ async def get_edges(
     try:
         return builder.get_repo_edges(url, skip=skip, limit=limit)
     except Exception as exc:
+        logger.exception("Failed to fetch graph edges")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
+            detail="Graph database is temporarily unavailable",
         ) from exc
 
 
@@ -86,7 +91,8 @@ async def get_file_subgraph(
     try:
         return builder.get_file_subgraph(url, path)
     except Exception as exc:
+        logger.exception("Failed to fetch file subgraph")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
+            detail="Graph database is temporarily unavailable",
         ) from exc

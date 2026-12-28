@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
@@ -24,6 +25,7 @@ from app.models.chat import (
     ChatSource,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/chat", tags=["chat"])
 
 
@@ -73,11 +75,23 @@ async def ask(
             )
             answer = generation.answer
         except OllamaModelUnavailable as exc:
-            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+            logger.exception("Configured Ollama model is unavailable")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Configured LLM model is unavailable",
+            ) from exc
         except OllamaTimeout as exc:
-            raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc)) from exc
+            logger.exception("Ollama generation timed out")
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="LLM generation timed out",
+            ) from exc
         except (OllamaUnavailable, OllamaResponseError) as exc:
-            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+            logger.exception("Ollama service error")
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="LLM service is temporarily unavailable",
+            ) from exc
 
     sources_by_location: dict[tuple[str, int, int], ChatSource] = {}
 
@@ -117,6 +131,36 @@ async def ask(
                 evidence.line_start,
                 evidence.line_end,
             )
+
+    existing_files = {
+        src.file_path.replace("\\", "/") for src in sources_by_location.values()
+    }
+    for evidence in built_context.graph_evidence:
+        for entity_id in evidence.path.entity_ids:
+            if not entity_id or not entity_id.strip():
+                continue
+            raw_path, sep, raw_symbol = entity_id.partition("::")
+            norm_path = raw_path.strip().replace("\\", "/")
+            if not norm_path:
+                continue
+            symbol = raw_symbol.strip() if sep else ""
+            if norm_path in existing_files:
+                # Only merge symbols into path-only entries (no line range) to avoid misattributing lines.
+                path_only_key = (norm_path, 0, 0)
+                if symbol and path_only_key in sources_by_location:
+                    existing = sources_by_location[path_only_key]
+                    merged_symbols = list(dict.fromkeys(existing.symbols + [symbol]))
+                    sources_by_location[path_only_key] = existing.model_copy(
+                        update={"symbols": merged_symbols}
+                    )
+                continue
+            add_source(
+                norm_path,
+                [symbol] if symbol else [],
+                None,
+                None,
+            )
+            existing_files.add(norm_path)
 
     return ChatAskResponse(
         answer=answer,

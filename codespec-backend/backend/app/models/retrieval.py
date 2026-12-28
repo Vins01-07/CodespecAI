@@ -59,3 +59,4 @@ class HybridRetrievalResponse(BaseModel):
     items: list[ContextItem]
     graph_evidence: list[GraphEvidence]
     truncated: bool
+    missing_symbols: list[str] = Field(default_factory=list)

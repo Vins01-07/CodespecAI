@@ -29,6 +29,7 @@ class RepositoryIndexingService:
         vector_store: QdrantVectorStore,
         max_file_bytes: int,
         repository_lock: Callable[[str], Any] | None = None,
+        cache_invalidator: Callable[[str], Any] | None = None,
     ) -> None:
         self.scanner = scanner
         self.parser_registry = parser_registry
@@ -37,6 +38,7 @@ class RepositoryIndexingService:
         self.vector_store = vector_store
         self.max_file_bytes = max_file_bytes
         self.repository_lock = repository_lock or (lambda _: nullcontext())
+        self.cache_invalidator = cache_invalidator
 
     def index_repository(
         self,
@@ -152,6 +154,15 @@ class RepositoryIndexingService:
         failed_files = len(failed_file_details)
         if failed_files == 0:
             self.vector_store.delete_missing_files(repository_key, indexed_paths)
+            if self.cache_invalidator is not None:
+                try:
+                    self.cache_invalidator(repository_key)
+                except Exception as exc:
+                    logger.warning(
+                        "Context cache invalidation failed for '%s' (%s)",
+                        repository_key,
+                        type(exc).__name__,
+                    )
 
         logger.info(
             "Repository indexing finished for '%s': %d/%d files indexed, %d chunks indexed, %d failed",

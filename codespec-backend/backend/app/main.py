@@ -21,9 +21,11 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.config import settings
-from app.db.neo4j import init_neo4j_schema
+from app.core.health import check_readiness
+from app.db.neo4j import close_driver, init_neo4j_schema
 from app.api.deps import get_vector_store
 from app.api.routes import repos, graph, impact, chat, diagrams, rag, retrieval
 
@@ -50,6 +52,10 @@ async def lifespan(app: FastAPI):  # type: ignore[type-arg]
     except Exception as exc:
         logger.warning("Qdrant initialization failed (%s)", type(exc).__name__)
     yield
+    try:
+        close_driver()
+    except Exception as exc:
+        logger.warning("Neo4j driver close failed (%s)", type(exc).__name__)
     logger.info("CodeSpec AI shutting down.")
 
 
@@ -70,8 +76,8 @@ app = FastAPI(
 # ---------------------------------------------------------------------------
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"] if settings.DEBUG else ["http://localhost:5173"],
-    allow_credentials=True,
+    allow_origins=settings.CORS_ALLOWED_ORIGINS,
+    allow_credentials=settings.CORS_ALLOW_CREDENTIALS,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -91,13 +97,33 @@ app.include_router(rag.router, prefix=prefix)
 
 
 # ---------------------------------------------------------------------------
-# Health check
+# Global exception handler
+# ---------------------------------------------------------------------------
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Log unhandled errors server-side and return a generic 500 response."""
+    logger.exception("Unhandled error for %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Health checks
 # ---------------------------------------------------------------------------
 @app.get("/health", tags=["health"])
-async def health(request: Request) -> dict:
+async def health() -> dict:
+    """Lightweight liveness probe; makes no external network calls."""
     return {
         "status": "ok",
         "app": settings.APP_NAME,
         "version": "0.1.0",
-        "vector_store": "ready" if getattr(request.app.state, "vector_store_ready", False) else "degraded",
     }
+
+
+@app.get("/health/ready", tags=["health"])
+async def health_ready() -> JSONResponse:
+    """Readiness probe checking Neo4j, Qdrant, Redis, TEI, and Ollama."""
+    status_code, payload = await check_readiness()
+    return JSONResponse(status_code=status_code, content=payload)

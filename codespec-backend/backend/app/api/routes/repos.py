@@ -8,6 +8,8 @@ GET  /repos/             — list all ingested repositories
 """
 from __future__ import annotations
 
+import hashlib
+import logging
 import shutil
 import uuid
 from pathlib import Path
@@ -20,6 +22,8 @@ from app.api.deps import get_graph_builder, get_task_history_repository
 from app.config import settings
 from app.core.graph.builder import GraphBuilder
 from app.core.indexing.workspace import resolve_repository_workspace
+from app.core.ingestion.security import sanitize_repo_name, validate_git_url
+from app.core.ingestion.zip_handler import canonical_zip_repo_url
 from app.core.task_history import TaskHistoryRepository, TaskStatusUnavailable
 from app.models.repository import (
     IngestTaskResponse,
@@ -30,6 +34,7 @@ from app.models.repository import (
 from app.workers.celery_app import celery_app
 from app.workers.tasks import index_repository_task, ingest_git_repo, ingest_zip_repo
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/repos", tags=["repositories"])
 
 
@@ -115,11 +120,24 @@ async def ingest_git(
 
     Returns the task ID immediately. Poll `/repos/task/{task_id}` for status.
     """
-    task = ingest_git_repo.delay(body.repo_url, body.branch or "main")
+    try:
+        validated_url = validate_git_url(
+            body.repo_url,
+            allow_local=settings.ALLOW_LOCAL_GIT_REPOS,
+            allow_private_hosts=settings.ALLOW_PRIVATE_GIT_HOSTS,
+            resolve_dns=not settings.ALLOW_LOCAL_GIT_REPOS,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    task = ingest_git_repo.delay(validated_url, body.branch or "main")
     history_repo.record_submitted(
         task.id,
         "codespec.ingest_git_repo",
-        repo_url=body.repo_url,
+        repo_url=validated_url,
     )
     return IngestTaskResponse(task_id=task.id, status="PENDING")
 
@@ -140,24 +158,63 @@ async def ingest_zip(
 
     The archive is saved to the workspace directory before the task is dispatched.
     """
-    workspace = Path(settings.REPO_WORKSPACE_DIR)
+    try:
+        safe_repo_name = sanitize_repo_name(repo_name)
+    except ValueError as exc:
+        await file.close()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    workspace = Path(settings.REPO_WORKSPACE_DIR).resolve()
     workspace.mkdir(parents=True, exist_ok=True)
 
-    # Save upload to a unique temp path
-    unique_name = f"{repo_name}_{uuid.uuid4().hex}.zip"
-    zip_path = workspace / unique_name
+    # Save upload to a unique temp path with streaming size enforcement
+    unique_name = f"{safe_repo_name}_{uuid.uuid4().hex}.zip"
+    zip_path = (workspace / unique_name).resolve()
+    if not zip_path.is_relative_to(workspace):
+        await file.close()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid repository upload destination.",
+        )
+
+    max_bytes = settings.MAX_ZIP_UPLOAD_BYTES
+    bytes_written = 0
+    chunk_size = 64 * 1024
+    hasher = hashlib.sha256()
     try:
         with zip_path.open("wb") as fp:
-            shutil.copyfileobj(file.file, fp)
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                bytes_written += len(chunk)
+                if bytes_written > max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"ZIP upload exceeds maximum allowed size of {max_bytes} bytes.",
+                    )
+                hasher.update(chunk)
+                fp.write(chunk)
+    except Exception:
+        zip_path.unlink(missing_ok=True)
+        raise
     finally:
         await file.close()
 
-    task = ingest_zip_repo.delay(str(zip_path), repo_name)
-    history_repo.record_submitted(
-        task.id,
-        "codespec.ingest_zip_repo",
-        repo_url=f"zip://{repo_name}",
-    )
+    canonical_repo_url = canonical_zip_repo_url(safe_repo_name, hasher.hexdigest())
+    try:
+        task = ingest_zip_repo.delay(str(zip_path), safe_repo_name, canonical_repo_url)
+        history_repo.record_submitted(
+            task.id,
+            "codespec.ingest_zip_repo",
+            repo_url=canonical_repo_url,
+        )
+    except Exception:
+        zip_path.unlink(missing_ok=True)
+        raise
     return IngestTaskResponse(task_id=task.id, status="PENDING")
 
 
@@ -196,7 +253,8 @@ async def list_repos(
     try:
         return builder.list_repositories()
     except Exception as exc:
+        logger.exception("Failed to list repositories from Neo4j")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Neo4j query failed: {exc}",
+            detail="Repository catalog is temporarily unavailable",
         ) from exc

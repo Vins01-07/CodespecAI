@@ -10,8 +10,18 @@ def get_driver() -> Driver:
         _driver = GraphDatabase.driver(
             settings.NEO4J_URI,
             auth=(settings.NEO4J_USERNAME, settings.NEO4J_PASSWORD),
+            connection_timeout=settings.NEO4J_CONNECTION_TIMEOUT_SECONDS,
         )
     return _driver
+
+
+def close_driver() -> None:
+    """Close and reset the shared Neo4j driver instance."""
+    global _driver
+    if _driver is not None:
+        driver = _driver
+        _driver = None
+        driver.close()
 
 
 def get_session() -> Session:

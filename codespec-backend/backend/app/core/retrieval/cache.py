@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 class RedisContextCache:
     """Caches assembled hybrid retrieval responses in Redis with SHA-256 hashed keys."""
 
-    KEY_VERSION = "v2"
+    KEY_VERSION = "v7"
 
     def __init__(
         self,
@@ -87,6 +87,36 @@ class RedisContextCache:
         except Exception as exc:
             logger.warning("Redis context cache write failed (%s)", type(exc).__name__)
             return False
+
+    def invalidate_repository(self, repo_id: str, batch_size: int = 200) -> int:
+        """Delete cached context entries for a single repository using non-blocking SCAN."""
+        if not self.enabled or self.client is None or not repo_id or not repo_id.strip():
+            return 0
+        pattern = f"codespec:context:{repo_id}:*"
+        deleted = 0
+        cursor = 0
+        try:
+            while True:
+                cursor, keys = self.client.scan(
+                    cursor=cursor, match=pattern, count=max(1, batch_size)
+                )
+                if keys:
+                    deleted += int(self.client.delete(*keys) or 0)
+                if not cursor or cursor == 0:
+                    break
+            logger.info(
+                "Invalidated %d cached context entries for repository '%s'",
+                deleted,
+                repo_id,
+            )
+            return deleted
+        except Exception as exc:
+            logger.warning(
+                "Redis context cache invalidation failed for '%s' (%s)",
+                repo_id,
+                type(exc).__name__,
+            )
+            return 0
 
     def health(self) -> bool:
         """Check if Redis connection is active."""

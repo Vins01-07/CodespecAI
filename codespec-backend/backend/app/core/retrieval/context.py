@@ -36,6 +36,18 @@ def build_rag_context_with_evidence(
 
     sections = [header]
     remaining = max_chars - len(header)
+    if retrieval.missing_symbols:
+        symbol_lines = "\n".join(f"- {sym}" for sym in retrieval.missing_symbols)
+        missing_notice = (
+            "\n\nMissing exact symbol notice (repository-scoped exact lookup in Qdrant/Neo4j):\n"
+            "The following explicitly requested code symbol(s) were NOT found in the indexed repository:\n"
+            f"{symbol_lines}\n"
+            "Do NOT substitute a semantically similar or differently named function for any symbol "
+            "listed above. State clearly that the requested symbol(s) were not found in the indexed repository."
+        )
+        if len(missing_notice) <= remaining:
+            sections.append(missing_notice)
+            remaining -= len(missing_notice)
     included_items: list[ContextItem] = []
     included_graph_evidence: list[GraphEvidence] = []
     seen_items: set[tuple[str, str, int, int]] = set()

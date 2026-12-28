@@ -85,10 +85,12 @@ class Neo4jGraphRetriever:
         depth_limit = min(max(depth, 0), 4)
         result_limit = min(max(limit, 1), 500)
         frontier = list(dict.fromkeys(entity_id for entity_id in seed_entity_ids if entity_id))
+        seed_set = set(frontier)
         visited = set(frontier)
         paths: dict[str, tuple[list[str], list[str], list[str]]] = {
             entity_id: ([entity_id], [], []) for entity_id in frontier
         }
+        emitted_paths: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = set()
         evidence: list[GraphEvidence] = []
         if not frontier or depth_limit == 0:
             return evidence
@@ -138,15 +140,27 @@ class Neo4jGraphRetriever:
                         values = dict(record)
                         entity_id = str(values.get("entity_id") or "")
                         source_id = str(values.get("source_id") or "")
-                        if not entity_id or entity_id in visited or source_id not in paths:
+                        if not entity_id or source_id not in paths:
                             continue
                         parent_entities, parent_relationships, parent_directions = paths[source_id]
+                        if entity_id in visited:
+                            if entity_id not in seed_set or entity_id in parent_entities:
+                                continue
                         entity_path = parent_entities + [entity_id]
                         relationships = parent_relationships + [str(values["rel_type"])]
                         directions = parent_directions + [str(values["direction"])]
-                        paths[entity_id] = (entity_path, relationships, directions)
-                        visited.add(entity_id)
-                        next_frontier.append(entity_id)
+                        path_key = (
+                            tuple(entity_path),
+                            tuple(relationships),
+                            tuple(directions),
+                        )
+                        if path_key in emitted_paths:
+                            continue
+                        emitted_paths.add(path_key)
+                        if entity_id not in seed_set:
+                            paths[entity_id] = (entity_path, relationships, directions)
+                            visited.add(entity_id)
+                            next_frontier.append(entity_id)
                         evidence.append(
                             GraphEvidence(
                                 entity_id=entity_id,

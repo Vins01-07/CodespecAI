@@ -20,7 +20,10 @@ from app.core.retrieval.filtering import (
     readme_exclusion_requested,
 )
 from app.core.retrieval.graph import GraphRetrievalError, Neo4jGraphRetriever
-from app.core.retrieval.symbols import extract_query_symbols
+from app.core.retrieval.symbols import (
+    extract_explicit_code_symbols,
+    extract_query_symbols,
+)
 from app.core.vectors.store import QdrantVectorStore, VectorHit, VectorStoreError
 from app.models.retrieval import (
     ContextItem,
@@ -147,6 +150,22 @@ class HybridRetrievalService:
             authoritative_seed_ids = list(
                 dict.fromkeys([*exact_seed_ids, *graph_name_seed_ids])
             )
+            explicit_symbols = extract_explicit_code_symbols(query)
+            found_symbol_names = {
+                str(hit.payload.get("entity_name")).strip()
+                for hit in exact_hits
+                if hit.payload.get("entity_name")
+            } | {
+                str(entity_id).rsplit("::", 1)[-1].strip()
+                for entity_id in graph_name_seed_ids
+                if entity_id
+            }
+            exact_checks_ran = callable(exact_lookup) or callable(graph_symbol_lookup)
+            missing_symbols = (
+                [sym for sym in explicit_symbols if sym not in found_symbol_names]
+                if explicit_symbols and exact_checks_ran
+                else []
+            )
             call_chain_mode = is_call_chain_query(query)
             allow_incoming_calls = bool(_CALLERS_QUERY_RE.search(query))
 
@@ -182,7 +201,20 @@ class HybridRetrievalService:
             graph_evidence = filter_graph_evidence(graph_evidence, query)
             max_graph_evidence = max(top_k * 2, 10)
             if len(graph_evidence) > max_graph_evidence:
-                graph_evidence = graph_evidence[:max_graph_evidence]
+                if call_chain_mode and len(eligible_seed_set) >= 2:
+                    bridge_paths = [
+                        evidence
+                        for evidence in graph_evidence
+                        if len(set(evidence.path.entity_ids) & eligible_seed_set) >= 2
+                    ]
+                    other_paths = [
+                        evidence
+                        for evidence in graph_evidence
+                        if len(set(evidence.path.entity_ids) & eligible_seed_set) < 2
+                    ]
+                    graph_evidence = (bridge_paths + other_paths)[:max_graph_evidence]
+                else:
+                    graph_evidence = graph_evidence[:max_graph_evidence]
             known_hit_entities = {
                 str(hit.payload.get("entity_id"))
                 for hit in [*semantic_hits, *exact_hits]
@@ -373,6 +405,7 @@ class HybridRetrievalService:
             items=context_items,
             graph_evidence=graph_evidence,
             truncated=truncated,
+            missing_symbols=missing_symbols,
         )
 
         # 3. Store in warm Redis cache

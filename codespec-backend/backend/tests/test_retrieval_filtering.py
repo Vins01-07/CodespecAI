@@ -203,7 +203,7 @@ def test_old_cached_response_is_filtered_and_new_keys_are_versioned():
 
     cached = cache.get(key, query=query)
 
-    assert ":v2:" in key
+    assert f":{RedisContextCache.KEY_VERSION}:" in key
     assert cached is not None
     assert [item.file_path for item in cached.items] == ["src/a.py"]
     assert [item.file_path for item in cached.graph_evidence] == ["src/a.py"]
@@ -261,5 +261,8 @@ def test_context_and_chat_sources_only_include_evidence_sent_to_model():
     assert response.json()["completion_reason"] == "length"
     assert response.json()["eval_count"] == 1024
     assert "docs/README.md" not in captured["prompt"]
-    assert [source["file_path"] for source in response.json()["sources"]] == ["src/a.py"]
+    assert [source["file_path"] for source in response.json()["sources"]] == [
+        "src/a.py",
+        "src/seed.py",
+    ]
     assert response.json()["sources"][0]["symbols"] == ["run", "another"]

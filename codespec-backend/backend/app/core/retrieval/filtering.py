@@ -20,13 +20,28 @@ _CALL_CHAIN_PATTERNS = (
     re.compile(
         r"\b(?:call\s*chain|call\s*graph|call\s*flow|execution\s*(?:path|flow|trace)|"
         r"trace\b|walk\s+through|step\s+by\s+step|what\s+does\b[\s\S]{0,40}\bcall\b|"
-        r"how\s+does\b[\s\S]{0,60}\bcall\b|calls?\b[\s\S]{0,30}\b(?:chain|flow|sequence)\b)",
+        r"how\s+does\b[\s\S]{0,60}\b(?:call|reach)\b|"
+        r"intermediate\s+(?:function|method|class|step|file|node)s?\b|"
+        r"calls?\b[\s\S]{0,30}\b(?:chain|flow|sequence)\b)",
         re.I,
     ),
 )
 
 _CALLERS_QUERY_RE = re.compile(
-    r"\b(?:(?:who|what)\s+(?:[\w-]+\s+){0,4}calls?|callers?\s+of|called\s+by)\b",
+    r"\b(?:"
+    r"(?:who|what)\s+(?!does\b|do\b|did\b)(?:[\w-]+\s+){0,4}calls?"
+    r"|callers?\s+of"
+    r"|called\s+by"
+    r"|dependents?\s+of"
+    r"|(?:affected|impacted)\s+by"
+    r"|impact\s+of\s+changing"
+    r"|blast\s+radius"
+    r"|(?:what|which)(?!\s+(?:does|do|did)\b)\s+(?:[\w-]+\s+){0,4}"
+    r"(?:depends?\s+on|uses?|imports?|references?|will\s+break|would\s+break|breaks?\s+if"
+    r"|(?:is|are|will\s+be|would\s+be)\s+(?:affected|impacted))"
+    r"|if\b[\s\S]{1,60}\b(?:changes?|changed|modif(?:y|ied)|remov(?:e|ed)|renam(?:e|ed)|refactor(?:ed)?)\b"
+    r"[\s\S]{0,80}\b(?:affected|impacted|break(?:s)?|broken|depend(?:s|ent|ents)?|callers?)\b"
+    r")\b",
     re.I,
 )
 

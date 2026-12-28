@@ -220,3 +220,64 @@ def extract_query_symbols(query: str, max_symbols: int = 20) -> list[str]:
             add(token)
 
     return ordered[:max_symbols]
+
+
+_FILE_EXTENSIONS = frozenset(
+    {
+        "py", "js", "jsx", "ts", "tsx", "java", "go", "cs",
+        "json", "md", "yaml", "yml", "txt", "toml", "ini", "cfg", "csv", "html", "css",
+    }
+)
+
+
+def extract_explicit_code_symbols(query: str, max_symbols: int = 20) -> list[str]:
+    """Extract only code-shaped identifiers explicitly referenced in a query.
+
+    Unlike extract_query_symbols(), excludes plain natural-language words so
+    conceptual questions do not trigger missing-symbol notices.
+    """
+    if not query or not query.strip():
+        return []
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def add(symbol: str) -> None:
+        cleaned = symbol.strip()
+        if not cleaned or cleaned in seen:
+            return
+        if cleaned.casefold() in _STOPWORDS:
+            return
+        seen.add(cleaned)
+        ordered.append(cleaned)
+
+    dotted_prefixes: set[str] = set()
+
+    for match in _BACKTICK_RE.findall(query):
+        parts = match.split(".")
+        if len(parts) > 1 and parts[-1].lower() in _FILE_EXTENSIONS:
+            dotted_prefixes.update(parts)
+            continue
+        if len(parts) > 1:
+            dotted_prefixes.update(parts[:-1])
+        add(parts[-1])
+
+    for match in _CALL_RE.findall(query):
+        add(match)
+
+    for match in _DOTTED_RE.findall(query):
+        parts = match.split(".")
+        if len(parts) > 1 and parts[-1].lower() in _FILE_EXTENSIONS:
+            dotted_prefixes.update(parts)
+            continue
+        if len(parts) > 1:
+            dotted_prefixes.update(parts[:-1])
+        add(parts[-1])
+
+    for token in _IDENT_RE.findall(query):
+        if token in dotted_prefixes:
+            continue
+        if "_" in token or _CAMEL_RE.search(token):
+            add(token)
+
+    return ordered[:max_symbols]

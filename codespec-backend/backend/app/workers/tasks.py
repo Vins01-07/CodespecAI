@@ -17,7 +17,7 @@ import logging
 import time
 from pathlib import Path
 
-from celery.exceptions import MaxRetriesExceededError
+from celery.exceptions import MaxRetriesExceededError, Retry
 import httpx
 from redis import Redis
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -42,6 +42,7 @@ from app.core.embeddings.service import (
 
 from app.core.indexing.service import RepositoryIndexingService
 from app.core.indexing.lock import RedisRepositoryLock, RepositoryLockBusy
+from app.core.retrieval.cache import RedisContextCache
 from app.core.task_history import TaskHistoryRepository
 
 from app.core.vectors.indexer import SemanticIndexer
@@ -355,54 +356,61 @@ def ingest_git_repo(self, repo_url: str, branch: str = "main") -> dict:
     max_retries=2,
     default_retry_delay=10,
 )
-def ingest_zip_repo(self, zip_path: str, repo_name: str) -> dict:
+def ingest_zip_repo(self, zip_path: str, repo_name: str, repo_url: str | None = None) -> dict:
     """
     Extract an uploaded ZIP archive and execute the ingestion pipeline.
     """
     task_id = getattr(self.request, "id", None)
     retry_count = int(getattr(self.request, "retries", 0) or 0)
-    repo_url: str | None = f"zip://{repo_name}"
+    expected_repo_url = repo_url
+    effective_repo_url: str | None = expected_repo_url or f"zip://{repo_name}"
     if task_id:
         _task_history.record_started(
             task_id,
             self.name,
-            repo_url=repo_url,
+            repo_url=effective_repo_url,
             retry_count=retry_count,
         )
 
+    zip_file = Path(zip_path)
     try:
-        zip_file = Path(zip_path)
         zip_bytes = zip_file.read_bytes()
 
         handler = ZipHandler(
             workspace=Path(settings.REPO_WORKSPACE_DIR)
         )
 
-        repo_dir, repo_url = handler.extract(
+        repo_dir, extracted_repo_url = handler.extract(
             zip_bytes,
             filename=repo_name,
         )
-
-        # Remove the temporary ZIP after successful extraction.
-        zip_file.unlink(missing_ok=True)
+        if expected_repo_url is not None and extracted_repo_url != expected_repo_url:
+            raise ValueError(
+                f"Extracted ZIP repository URL '{extracted_repo_url}' does not match "
+                f"expected URL '{expected_repo_url}'."
+            )
+        effective_repo_url = extracted_repo_url
 
         result = _run_pipeline(
             repo_dir=repo_dir,
-            repo_url=repo_url,
+            repo_url=effective_repo_url,
             repo_name=repo_name,
             branch="local",
             task_id=task_id,
         )
+        # Remove the temporary ZIP only after ingestion succeeds so retries can re-read it.
+        zip_file.unlink(missing_ok=True)
         if task_id:
             _task_history.record_success(
                 task_id,
                 result,
                 task_name=self.name,
-                repo_url=repo_url,
+                repo_url=effective_repo_url,
             )
         return result
 
     except ValueError as exc:
+        zip_file.unlink(missing_ok=True)
         logger.error(
             "ingest_zip_repo rejected: %s",
             exc,
@@ -412,7 +420,7 @@ def ingest_zip_repo(self, zip_path: str, repo_name: str) -> dict:
                 task_id,
                 _task_error_message(exc),
                 task_name=self.name,
-                repo_url=repo_url,
+                repo_url=effective_repo_url,
                 retry_count=retry_count,
             )
         raise
@@ -423,7 +431,15 @@ def ingest_zip_repo(self, zip_path: str, repo_name: str) -> dict:
             exc,
             exc_info=True,
         )
-        _record_retry_or_failure(self, exc, repo_url=repo_url, retryable=True)
+        try:
+            _record_retry_or_failure(self, exc, repo_url=effective_repo_url, retryable=True)
+        except Retry:
+            # Keep the temporary ZIP on disk while Celery retries this task.
+            raise
+        except Exception:
+            # Terminal failure (non-retryable or retries exhausted): clean up the temporary ZIP.
+            zip_file.unlink(missing_ok=True)
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -500,6 +516,12 @@ def index_repository_task(
         )
 
         # 5. Initialize repository indexing service
+        context_cache = RedisContextCache(
+            redis_url=settings.REDIS_URL,
+            enabled=settings.REDIS_CACHE_ENABLED,
+            ttl_seconds=settings.REDIS_CACHE_TTL_SECONDS,
+            client=redis_client,
+        )
         service = RepositoryIndexingService(
             scanner=RepoScanner(),
             parser_registry=ParserRegistry(),
@@ -512,6 +534,7 @@ def index_repository_task(
                 timeout=settings.INDEX_LOCK_TIMEOUT_SECONDS,
                 blocking_timeout=settings.INDEX_LOCK_WAIT_SECONDS,
             ),
+            cache_invalidator=context_cache.invalidate_repository,
         )
 
         last_progress_at = 0.0

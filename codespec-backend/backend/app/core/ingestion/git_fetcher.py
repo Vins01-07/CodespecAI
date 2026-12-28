@@ -4,19 +4,43 @@ import shutil
 from pathlib import Path
 from git import Repo, GitCommandError
 from app.config import settings
+from app.core.ingestion.security import sanitize_repo_name, validate_git_url
 
 logger = logging.getLogger(__name__)
 
 
 class GitFetcher:
-    def __init__(self, workspace: Path | None = None):
+    def __init__(
+        self,
+        workspace: Path | None = None,
+        *,
+        allow_local: bool | None = None,
+        allow_private_hosts: bool | None = None,
+    ):
         self.workspace = workspace or Path(settings.REPO_WORKSPACE_DIR)
         self.workspace.mkdir(parents=True, exist_ok=True)
+        self.allow_local = settings.ALLOW_LOCAL_GIT_REPOS if allow_local is None else allow_local
+        self.allow_private_hosts = (
+            settings.ALLOW_PRIVATE_GIT_HOSTS
+            if allow_private_hosts is None
+            else allow_private_hosts
+        )
 
     def fetch(self, repo_url: str, branch: str | None = None) -> Path:
+        repo_url = validate_git_url(
+            repo_url,
+            allow_local=self.allow_local,
+            allow_private_hosts=self.allow_private_hosts,
+            resolve_dns=not self.allow_local,
+        )
         slug = hashlib.sha256(repo_url.encode("utf-8")).hexdigest()[:12]
-        repo_name = repo_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+        raw_name = repo_url.rstrip("/\\").replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".git")
+        try:
+            repo_name = sanitize_repo_name(raw_name)
+        except ValueError:
+            repo_name = "repo"
         dest = self.workspace / f"{repo_name}_{slug}"
+        created_dest = False
 
         target_branch = branch.strip() if branch else None
 
@@ -30,6 +54,7 @@ class GitFetcher:
         if not (dest / ".git").is_dir():
             logger.info("Initializing new git clone for %s at %s", repo_url, dest)
             dest.mkdir(parents=True, exist_ok=True)
+            created_dest = True
             repo = Repo.init(str(dest))
             repo.create_remote("origin", repo_url)
         else:
@@ -84,6 +109,9 @@ class GitFetcher:
                 repo.git.clean("-fd")
 
         except GitCommandError as exc:
+            if created_dest:
+                repo.close()
+                shutil.rmtree(dest, ignore_errors=True)
             err_msg = (exc.stderr or str(exc)).lower()
             if (
                 "couldn't find remote ref" in err_msg
