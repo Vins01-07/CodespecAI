@@ -47,22 +47,34 @@ class PythonParser(BaseParser):
         results: list[FunctionDef],
         is_method: bool,
         class_name: str | None = None,
+        parent_function: str | None = None,
     ) -> None:
         for child in node.children:
             if child.type == "function_definition":
                 results.append(
-                    self._parse_function(child, source, file_path, is_method, class_name)
+                    self._parse_function(
+                        child, source, file_path, is_method, class_name, parent_function
+                    )
                 )
             elif child.type == "decorated_definition":
                 # decorated functions: decorator(s) + function_definition
                 for inner in child.children:
                     if inner.type == "function_definition":
                         results.append(
-                            self._parse_function(inner, source, file_path, is_method, class_name)
+                            self._parse_function(
+                                inner,
+                                source,
+                                file_path,
+                                is_method,
+                                class_name,
+                                parent_function,
+                            )
                         )
             elif child.type not in ("class_definition",):
-                # Recurse into module-level blocks but NOT into class bodies
-                self._collect_functions(child, source, file_path, results, is_method, class_name)
+                # Recurse into module-level or enclosing blocks but NOT into class bodies
+                self._collect_functions(
+                    child, source, file_path, results, is_method, class_name, parent_function
+                )
 
     def _parse_function(
         self,
@@ -71,15 +83,37 @@ class PythonParser(BaseParser):
         file_path: str,
         is_method: bool,
         class_name: str | None = None,
+        parent_function: str | None = None,
     ) -> FunctionDef:
         name = self._first_child_text(node, source, "identifier") or "<anonymous>"
         params = self._parse_params(node, source)
         return_type = self._parse_return_type(node, source)
         body = node.child_by_field_name("body")
         docstring = self._extract_docstring_from_body(body, source) if body else None
-        calls = self._walk_calls(body, source) if body else []
+        calls = (
+            self._walk_calls(
+                body,
+                source,
+                skip_node_types=frozenset({"function_definition", "class_definition"}),
+            )
+            if body
+            else []
+        )
         instantiations = self._extract_python_instantiations(body, source) if body else []
         uses = self._extract_python_uses(node, body, source, instantiations)
+
+        nested_functions: list[FunctionDef] = []
+        if body:
+            qualified_parent = f"{parent_function}::{name}" if parent_function else name
+            self._collect_functions(
+                body,
+                source,
+                file_path,
+                nested_functions,
+                is_method=False,
+                class_name=class_name,
+                parent_function=qualified_parent,
+            )
 
         return FunctionDef(
             name=name,
@@ -93,6 +127,8 @@ class PythonParser(BaseParser):
             class_name=class_name,
             instantiations=instantiations,
             uses=uses,
+            parent_function=parent_function,
+            nested_functions=nested_functions,
         )
 
     def _extract_python_instantiations(self, body_node: Node, source: bytes) -> list[str]:
@@ -100,6 +136,8 @@ class PythonParser(BaseParser):
         instantiations: list[str] = []
 
         def _walk(n: Node) -> None:
+            if n is not body_node and n.type in ("function_definition", "class_definition"):
+                return
             if n.type == "call":
                 fn_node = n.child_by_field_name("function")
                 if fn_node:
@@ -156,6 +194,8 @@ class PythonParser(BaseParser):
         # 4. Body type annotations (e.g. user: User = ...)
         if body_node:
             def _walk_body_types(n: Node) -> None:
+                if n is not body_node and n.type in ("function_definition", "class_definition"):
+                    return
                 if n.type == "type":
                     _add_type_str(self._node_text(n, source))
                 elif n.type == "call":

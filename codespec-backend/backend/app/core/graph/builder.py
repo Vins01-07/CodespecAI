@@ -30,6 +30,29 @@ from app.models.parser_models import ClassDef, FileSummary, FunctionDef
 logger = logging.getLogger(__name__)
 
 
+def _iter_function_tree(
+    fn: FunctionDef, parent_id: str | None = None
+) -> list[tuple[FunctionDef, str | None]]:
+    """Return (function, parent_id) pairs in pre-order including nested functions."""
+    items: list[tuple[FunctionDef, str | None]] = [(fn, parent_id)]
+    for nested in fn.nested_functions:
+        items.extend(_iter_function_tree(nested, fn.id))
+    return items
+
+
+def _iter_all_functions_with_parent(
+    summary: FileSummary,
+) -> list[tuple[FunctionDef, str | None]]:
+    """Return all top-level functions, class methods, and nested functions with parent IDs."""
+    items: list[tuple[FunctionDef, str | None]] = []
+    for cls in summary.classes:
+        for method in cls.methods:
+            items.extend(_iter_function_tree(method, None))
+    for fn in summary.functions:
+        items.extend(_iter_function_tree(fn, None))
+    return items
+
+
 class RepoSymbolTable:
     """
     Repository-level symbol table and scope-aware resolver.
@@ -56,6 +79,8 @@ class RepoSymbolTable:
         self.top_level_funcs_by_file: dict[str, dict[str, FunctionDef]] = {}
         self.methods_by_class: dict[tuple[str, str], dict[str, FunctionDef]] = {}
         self.funcs_by_name: dict[str, list[FunctionDef]] = {}
+        self.nested_funcs_by_parent_id: dict[str, dict[str, FunctionDef]] = {}
+        self.parent_id_by_func_id: dict[str, str] = {}
 
         self.resolved_file_imports: dict[str, set[str]] = {}
         self.imported_symbols: dict[str, dict[str, str]] = {}
@@ -96,12 +121,28 @@ class RepoSymbolTable:
                         self.funcs_by_id[m.id] = m
                     self.methods_by_class.setdefault((path, cls.name), {})[m.name] = m
                     self.funcs_by_name.setdefault(m.name, []).append(m)
+                    self._index_nested_functions(m)
 
             for fn in s.functions:
                 if fn.id:
                     self.funcs_by_id[fn.id] = fn
                 self.top_level_funcs_by_file[path][fn.name] = fn
                 self.funcs_by_name.setdefault(fn.name, []).append(fn)
+                self._index_nested_functions(fn)
+
+    def _index_nested_functions(self, parent: FunctionDef) -> None:
+        """Index nested functions without exposing them as top-level or importable symbols."""
+        if not parent.nested_functions:
+            return
+        parent_id = parent.id
+        for nested in parent.nested_functions:
+            if nested.id:
+                self.funcs_by_id[nested.id] = nested
+            if parent_id:
+                self.nested_funcs_by_parent_id.setdefault(parent_id, {})[nested.name] = nested
+                if nested.id:
+                    self.parent_id_by_func_id[nested.id] = parent_id
+            self._index_nested_functions(nested)
 
     def _resolve_module_to_file(
         self, current_file: str, module_str: str, is_relative: bool
@@ -306,6 +347,15 @@ class RepoSymbolTable:
 
         # 3. Direct bare name
         if "." not in call_clean:
+            # 3a. Nested functions defined inside caller or enclosing parent scopes
+            if caller.id:
+                scope_id: str | None = caller.id
+                while scope_id:
+                    nested = self.nested_funcs_by_parent_id.get(scope_id, {}).get(call_clean)
+                    if nested:
+                        return nested
+                    scope_id = self.parent_id_by_func_id.get(scope_id)
+
             if caller.class_name:
                 m = self.methods_by_class.get((caller_file, caller.class_name), {}).get(call_clean)
                 if m:
@@ -459,12 +509,11 @@ class GraphBuilder:
     def _merge_functions(
         self, session: Session, summary: FileSummary, repo_url: str
     ) -> int:
-        """Merge all top-level functions and class methods."""
-        all_funcs: list[FunctionDef] = list(summary.functions)
-        for cls in summary.classes:
-            all_funcs.extend(cls.methods)
+        """Merge all top-level functions, class methods, and nested functions."""
+        all_funcs = _iter_all_functions_with_parent(summary)
 
-        for fn in all_funcs:
+        for fn, parent_id in all_funcs:
+            is_nested = parent_id is not None or fn.parent_function is not None
             session.run(
                 """
                 MATCH (f:File {repo_url: $repo_url, path: $file_path})
@@ -473,25 +522,29 @@ class GraphBuilder:
                     id:       $id
                 })
                 ON CREATE SET
-    fn.name         = $name,
-    fn.file_path    = $file_path,
-    fn.class_name   = $class_name,
-    fn.line_start   = $line_start,
-    fn.line_end     = $line_end,
-    fn.parameters   = $fn_parameters,
-    fn.return_type  = $return_type,
-    fn.docstring    = $docstring,
-    fn.created_at   = timestamp()
+    fn.name            = $name,
+    fn.file_path       = $file_path,
+    fn.class_name      = $class_name,
+    fn.parent_function = $parent_function,
+    fn.is_nested       = $is_nested,
+    fn.line_start      = $line_start,
+    fn.line_end        = $line_end,
+    fn.parameters      = $fn_parameters,
+    fn.return_type     = $return_type,
+    fn.docstring       = $docstring,
+    fn.created_at      = timestamp()
 ON MATCH SET
-    fn.name         = $name,
-    fn.file_path    = $file_path,
-    fn.class_name   = $class_name,
-    fn.line_start   = $line_start,
-    fn.line_end     = $line_end,
-    fn.parameters   = $fn_parameters,
-    fn.return_type  = $return_type,
-    fn.docstring    = $docstring,
-    fn.updated_at   = timestamp()
+    fn.name            = $name,
+    fn.file_path       = $file_path,
+    fn.class_name      = $class_name,
+    fn.parent_function = $parent_function,
+    fn.is_nested       = $is_nested,
+    fn.line_start      = $line_start,
+    fn.line_end        = $line_end,
+    fn.parameters      = $fn_parameters,
+    fn.return_type     = $return_type,
+    fn.docstring       = $docstring,
+    fn.updated_at      = timestamp()
                 MERGE (f)-[:DEFINES]->(fn)
                 """,
                 repo_url=repo_url,
@@ -499,12 +552,25 @@ ON MATCH SET
                 file_path=summary.path,
                 name=fn.name,
                 class_name=fn.class_name,
+                parent_function=fn.parent_function,
+                is_nested=is_nested,
                 line_start=fn.line_start,
                 line_end=fn.line_end,
                 fn_parameters=fn.parameters,
                 return_type=fn.return_type,
                 docstring=fn.docstring,
             )
+            if parent_id:
+                session.run(
+                    """
+                    MATCH (parent:Function {repo_url: $repo_url, id: $parent_id})
+                    MATCH (nested:Function {repo_url: $repo_url, id: $nested_id})
+                    MERGE (parent)-[:DEFINES_NESTED]->(nested)
+                    """,
+                    repo_url=repo_url,
+                    parent_id=parent_id,
+                    nested_id=fn.id,
+                )
         return len(all_funcs)
 
     def _merge_classes(
@@ -612,9 +678,7 @@ ON MATCH SET
         """Create Function -[:INSTANTIATES]-> Class edges."""
         count = 0
         for s in table.summaries:
-            all_funcs: list[FunctionDef] = list(s.functions)
-            for cls in s.classes:
-                all_funcs.extend(cls.methods)
+            all_funcs = [fn for fn, _ in _iter_all_functions_with_parent(s)]
 
             for fn in all_funcs:
                 # Combine explicit instantiations and calls that resolve to a class
@@ -648,9 +712,7 @@ ON MATCH SET
         """Create Function -[:USES]-> Class edges."""
         count = 0
         for s in table.summaries:
-            all_funcs: list[FunctionDef] = list(s.functions)
-            for cls in s.classes:
-                all_funcs.extend(cls.methods)
+            all_funcs = [fn for fn, _ in _iter_all_functions_with_parent(s)]
 
             for fn in all_funcs:
                 # Combine type references and instantiations
@@ -679,9 +741,7 @@ ON MATCH SET
         """Create Function -[:CALLS]-> Function edges using scoped resolution."""
         count = 0
         for s in table.summaries:
-            all_funcs: list[FunctionDef] = list(s.functions)
-            for cls in s.classes:
-                all_funcs.extend(cls.methods)
+            all_funcs = [fn for fn, _ in _iter_all_functions_with_parent(s)]
 
             for fn in all_funcs:
                 linked_callees: set[str] = set()

@@ -42,17 +42,23 @@ class CodeChunker:
             lines = [text]
 
         chunks: list[CodeChunk] = []
+        def _register_function(fn: FunctionDef) -> None:
+            if fn.id:
+                functions[fn.id] = fn
+            for nested in fn.nested_functions:
+                _register_function(nested)
+
         class_method_ids = {
             method.id for class_def in summary.classes for method in class_def.methods
         }
         functions: dict[str, FunctionDef] = {}
         for function in summary.functions:
             if function.id and function.id not in class_method_ids:
-                functions[function.id] = function
+                _register_function(function)
         for class_def in summary.classes:
             for method in class_def.methods:
                 if method.id:
-                    functions[method.id] = method
+                    _register_function(method)
 
         for class_def in sorted(summary.classes, key=lambda item: (item.line_start, item.id or "")):
             methods = [method for method in class_def.methods if method.id]
@@ -84,7 +90,7 @@ class CodeChunker:
                     file_path,
                     function.id or f"{file_path}::{function.name}",
                     function.name,
-                    "method" if function.class_name else "function",
+                    "method" if (function.class_name and not function.parent_function) else "function",
                     summary.language,
                     lines,
                     function.line_start,

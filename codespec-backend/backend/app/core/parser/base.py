@@ -161,15 +161,23 @@ class BaseParser(ABC):
         return None
 
     @staticmethod
-    def _walk_calls(node: "Node", source: bytes) -> list[str]:
+    def _walk_calls(
+        node: "Node",
+        source: bytes,
+        skip_node_types: frozenset[str] = frozenset(),
+    ) -> list[str]:
         """
         Recursively collect all call_expression identifiers under `node`.
         Returns bare function names like 'save', 'os.path.join', etc.
         Does not include explicit object creations (new_expression, etc.).
+        When `skip_node_types` is provided, descendant nodes of those types
+        (e.g. nested function/class definitions) are not traversed.
         """
         calls: list[str] = []
 
         def _walk(n: "Node") -> None:
+            if n is not node and n.type in skip_node_types:
+                return
             if n.type == "call":
                 # Python tree-sitter: call → (function: ...) (arguments: ...)
                 fn_node = n.child_by_field_name("function")

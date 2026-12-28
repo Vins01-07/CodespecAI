@@ -15,14 +15,19 @@ class FunctionDef:
     class_name: str | None = None
     instantiations: list[str] = field(default_factory=list)
     uses: list[str] = field(default_factory=list)
+    parent_function: str | None = None
+    nested_functions: list["FunctionDef"] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         norm_path = self.file_path.replace("\\", "/")
         if not self.id:
+            parts = [norm_path]
             if self.class_name:
-                self.id = f"{norm_path}::{self.class_name}::{self.name}"
-            else:
-                self.id = f"{norm_path}::{self.name}"
+                parts.append(self.class_name)
+            if self.parent_function:
+                parts.append(self.parent_function)
+            parts.append(self.name)
+            self.id = "::".join(parts)
 
 
 @dataclass
