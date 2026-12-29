@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Search, FolderGit2, AlertCircle, RefreshCw, Terminal, BookOpen, Compass } from "lucide-react";
 import useRepositoryStore from "../store/repositoryStore";
 import searchApi from "../services/searchApi";
+import { getApiErrorMessage } from "../services/api";
 import SearchBar from "../components/search/SearchBar";
 import SearchResults from "../components/search/SearchResults";
 import ArchitecturalResultsPanel from "../components/search/ImpactGraph";
@@ -12,7 +13,7 @@ import Card from "../components/common/Card";
 import Badge from "../components/common/Badge";
 
 function KnowledgeSearch() {
-    const { activeRepository, repositories } = useRepositoryStore();
+    const { activeRepository, repositories, fetchRepositories, hasLoaded } = useRepositoryStore();
     const [query, setQuery] = useState("");
     const [results, setResults] = useState([]);
     const [hasSearched, setHasSearched] = useState(false);
@@ -22,6 +23,12 @@ function KnowledgeSearch() {
 
     const readyRepositories = repositories.filter((r) => r.status === "Ready");
     const currentRepo = activeRepository?.status === "Ready" ? activeRepository : readyRepositories[0] || activeRepository;
+
+    useEffect(() => {
+        if (!hasLoaded) {
+            fetchRepositories();
+        }
+    }, [hasLoaded, fetchRepositories]);
 
     const handleSearch = async (searchQuery) => {
         const trimmed = searchQuery?.trim() || "";
@@ -34,17 +41,22 @@ function KnowledgeSearch() {
             return;
         }
 
+        if (!currentRepo?.url) {
+            setError("Please select an ingested repository before searching.");
+            setHasSearched(false);
+            return;
+        }
+
         setIsLoading(true);
         setError(null);
         setHasSearched(true);
         setActiveFilter("all");
 
         try {
-            const data = await searchApi.search(trimmed, currentRepo?.id);
+            const data = await searchApi.search(trimmed, currentRepo.url);
             setResults(data?.results || []);
         } catch (err) {
-            console.error("Search failed:", err);
-            setError("Unable to search the codebase. Please check network connectivity and try again.");
+            setError(getApiErrorMessage(err, "Unable to search the codebase via /api/v1/retrieval/search."));
             setResults([]);
         } finally {
             setIsLoading(false);

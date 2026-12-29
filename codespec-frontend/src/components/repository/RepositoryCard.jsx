@@ -101,14 +101,18 @@ function RepositoryCard({
                 <div className="metric-mini-item">
                     <span className="metric-mini-label">Files</span>
                     <span className="metric-mini-val font-mono">
-                        {repository.metrics?.files?.toLocaleString() || "1,248"}
+                        {typeof repository.file_count === "number"
+                            ? repository.file_count.toLocaleString()
+                            : typeof repository.metrics?.files === "number"
+                            ? repository.metrics.files.toLocaleString()
+                            : "0"}
                     </span>
                 </div>
                 <div className="metric-mini-divider" />
                 <div className="metric-mini-item">
-                    <span className="metric-mini-label">Services</span>
+                    <span className="metric-mini-label">Source</span>
                     <span className="metric-mini-val font-mono">
-                        {repository.metrics?.services || "12"}
+                        {isZip ? "ZIP" : "Git"}
                     </span>
                 </div>
                 <div className="metric-mini-divider" />

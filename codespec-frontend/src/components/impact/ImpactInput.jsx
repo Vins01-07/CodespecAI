@@ -13,10 +13,9 @@ import Card from "../common/Card";
 import Badge from "../common/Badge";
 
 const CHANGE_TYPES = [
-    { value: "modify", label: "Modify Implementation", desc: "Internal logic or refactoring" },
-    { value: "signature_change", label: "Signature Change", desc: "Parameters or return types" },
-    { value: "delete", label: "Delete / Deprecate", desc: "Removal of symbol or endpoint" },
-    { value: "dependency_update", label: "Dependency Update", desc: "Upgrading external package" },
+    { value: "function", label: "Function / Method", desc: "Entity ID format: path/to/file.py::func_name" },
+    { value: "class", label: "Class", desc: "Entity ID format: path/to/file.py::ClassName" },
+    { value: "file", label: "File", desc: "Entity ID format: path/to/file.py" },
 ];
 
 export function ImpactInput({
@@ -61,7 +60,7 @@ export function ImpactInput({
                         </span>
                     </div>
                     <span className="impact-subtitle-hint">
-                        Enter a file, class, function, or select a preset
+                        Enter a backend entity ID (e.g. path/to/file.py::symbol or file path)
                     </span>
                 </div>
 
@@ -80,7 +79,7 @@ export function ImpactInput({
                                     setTarget(e.target.value);
                                     if (validationError) setValidationError(null);
                                 }}
-                                placeholder="e.g., src/auth/service.py:authenticateUser or UserService"
+                                placeholder="e.g., app/api/routes/repos.py::list_repos or app/main.py"
                                 className="impact-text-field font-mono"
                                 disabled={isLoading}
                             />

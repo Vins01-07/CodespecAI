@@ -1,7 +1,25 @@
 import { useState } from "react";
-import { Layers, ChevronDown, ChevronUp, Globe, Server, Database, HardDrive, Network, Filter } from "lucide-react";
+import { Layers, ChevronDown, ChevronUp, Globe, Server, Database, HardDrive, Network, Filter, FileCode, Box, Code2 } from "lucide-react";
 
 export const CATEGORY_CONFIG = {
+    file: {
+        label: "File",
+        color: "#38BDF8",
+        description: "Source files in repository",
+        icon: FileCode,
+    },
+    class: {
+        label: "Class",
+        color: "#F59E0B",
+        description: "Class definitions",
+        icon: Box,
+    },
+    function: {
+        label: "Function",
+        color: "#FF3548",
+        description: "Functions & methods",
+        icon: Code2,
+    },
     frontend: {
         label: "Frontend",
         color: "#FF5A6E",

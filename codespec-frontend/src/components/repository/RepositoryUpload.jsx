@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import Button from "../common/Button";
 import repositoryApi from "../../services/repositoryApi";
+import { getApiErrorMessage } from "../../services/api";
 import useRepositoryStore from "../../store/repositoryStore";
 
 function RepositoryUpload({ onSuccess, onCancel }) {
@@ -31,7 +32,7 @@ function RepositoryUpload({ onSuccess, onCancel }) {
     const [successMessage, setSuccessMessage] = useState(null);
 
     const fileInputRef = useRef(null);
-    const { addRepository } = useRepositoryStore();
+    const { addRepository, startIngestionPolling } = useRepositoryStore();
 
     // Handle File Drop & Selection
     const handleFileSelect = (file) => {
@@ -104,49 +105,47 @@ function RepositoryUpload({ onSuccess, onCancel }) {
 
             setIsSubmitting(true);
             try {
-                // Call API layer if backend endpoint is live
-                let responseData;
-                try {
-                    responseData = await repositoryApi.importGitRepository({
-                        url: trimmedUrl,
-                        branch: targetBranch,
-                        provider: "git",
-                    });
-                } catch {
-                    // Backend offline/fallback mode
-                    responseData = null;
-                }
+                const responseData = await repositoryApi.ingestGitRepository({
+                    repo_url: trimmedUrl,
+                    branch: targetBranch,
+                });
 
-                // Add to local Zustand store
+                const taskId = responseData?.task_id;
                 const newRepo = {
-                    id: responseData?.id || `repo-${Date.now()}`,
-                    name: responseData?.name || repoName,
+                    id: trimmedUrl,
+                    name: repoName,
                     provider: "github",
                     url: trimmedUrl,
-                    status: responseData?.status || "Processing",
+                    status: "Pending",
                     branch: targetBranch,
-                    commit: responseData?.commit || "a1b2c3d",
-                    language: "Analyzing...",
-                    size: "Pending",
-                    lastIndexed: "Queued for AST parsing",
-                    createdAt: new Date().toISOString().split("T")[0],
+                    file_count: 0,
+                    lastIndexed: taskId
+                        ? `Queued (task ${taskId.slice(0, 8)}...)`
+                        : "Queued for graph ingestion",
                     metrics: {
                         files: 0,
-                        services: 0,
-                        apis: 0,
-                        functions: 0,
-                        dependencies: 0,
+                        services: null,
+                        apis: null,
+                        functions: null,
+                        dependencies: null,
                     },
                 };
 
                 addRepository(newRepo);
-                setSuccessMessage(`Repository "${repoName}" queued for ingestion successfully!`);
+                if (taskId) {
+                    startIngestionPolling(taskId, trimmedUrl);
+                }
+                setSuccessMessage(
+                    taskId
+                        ? `Repository "${repoName}" queued for ingestion (task ${taskId}).`
+                        : `Repository "${repoName}" queued for ingestion.`
+                );
 
                 setTimeout(() => {
                     if (onSuccess) onSuccess(newRepo);
-                }, 800);
+                }, 600);
             } catch (err) {
-                setError(err.message || "Failed to import repository. Please check connection.");
+                setError(getApiErrorMessage(err, "Failed to dispatch git ingestion task."));
             } finally {
                 setIsSubmitting(false);
             }
@@ -159,46 +158,50 @@ function RepositoryUpload({ onSuccess, onCancel }) {
 
             setIsSubmitting(true);
             try {
-                const formData = new FormData();
-                formData.append("file", zipFile);
+                const rawRepoName = zipFile.name.replace(/\.zip$/i, "").trim() || "archive";
+                const responseData = await repositoryApi.ingestZipRepository({
+                    repoName: rawRepoName,
+                    file: zipFile,
+                });
 
-                let responseData;
-                try {
-                    responseData = await repositoryApi.uploadZipRepository(formData);
-                } catch {
-                    responseData = null;
-                }
-
-                const repoName = zipFile.name.replace(/\.zip$/i, "");
+                const taskId = responseData?.task_id;
+                const pendingKey = `zip://pending/${rawRepoName}/${taskId || Date.now()}`;
                 const newRepo = {
-                    id: responseData?.id || `repo-${Date.now()}`,
-                    name: `${repoName}.zip`,
+                    id: pendingKey,
+                    name: rawRepoName,
                     provider: "zip",
-                    url: `local://archive/${zipFile.name}`,
-                    status: responseData?.status || "Processing",
+                    url: pendingKey,
+                    status: "Pending",
                     branch: "main",
-                    commit: "local-archive",
-                    language: "Detecting...",
+                    file_count: 0,
                     size: formatFileSize(zipFile.size),
-                    lastIndexed: "Extracting archive...",
-                    createdAt: new Date().toISOString().split("T")[0],
+                    lastIndexed: taskId
+                        ? `Queued (task ${taskId.slice(0, 8)}...)`
+                        : "Queued for extraction",
                     metrics: {
                         files: 0,
-                        services: 0,
-                        apis: 0,
-                        functions: 0,
-                        dependencies: 0,
+                        services: null,
+                        apis: null,
+                        functions: null,
+                        dependencies: null,
                     },
                 };
 
                 addRepository(newRepo);
-                setSuccessMessage(`Archive "${zipFile.name}" uploaded and queued for indexing!`);
+                if (taskId) {
+                    startIngestionPolling(taskId, pendingKey);
+                }
+                setSuccessMessage(
+                    taskId
+                        ? `Archive "${zipFile.name}" uploaded (task ${taskId}).`
+                        : `Archive "${zipFile.name}" uploaded and queued for ingestion.`
+                );
 
                 setTimeout(() => {
                     if (onSuccess) onSuccess(newRepo);
-                }, 800);
+                }, 600);
             } catch (err) {
-                setError(err.message || "Failed to upload ZIP archive.");
+                setError(getApiErrorMessage(err, "Failed to upload ZIP archive for ingestion."));
             } finally {
                 setIsSubmitting(false);
             }

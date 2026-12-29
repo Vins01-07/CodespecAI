@@ -108,10 +108,26 @@ function getOverallStatus(repo) {
 // â”€â”€â”€ Page Component â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function Ingestion() {
     const navigate = useNavigate();
-    const { repositories, activeRepository } = useRepositoryStore();
+    const {
+        repositories,
+        activeRepository,
+        fetchRepositories,
+        hasLoaded,
+        isLoading,
+        ingestionTasks,
+        indexingTasks,
+        triggerSemanticIndexing,
+    } = useRepositoryStore();
 
-    // Find the repository that is currently processing / most recently relevant
     const [selectedRepoId, setSelectedRepoId] = useState(null);
+    const [indexTriggerError, setIndexTriggerError] = useState(null);
+    const [isStartingIndex, setIsStartingIndex] = useState(false);
+
+    useEffect(() => {
+        if (!hasLoaded) {
+            fetchRepositories();
+        }
+    }, [hasLoaded, fetchRepositories]);
 
     // Derive the repo to display: first pick selected, then any processing, then active
     const processingRepos = repositories.filter(
@@ -120,24 +136,42 @@ function Ingestion() {
 
     const displayRepo = (() => {
         if (selectedRepoId) {
-            const found = repositories.find((r) => r.id === selectedRepoId);
+            const found = repositories.find((r) => r.id === selectedRepoId || r.url === selectedRepoId);
             if (found) return found;
         }
         if (processingRepos.length > 0) return processingRepos[0];
         return activeRepository;
     })();
 
+    const activeIngestionTask = displayRepo ? ingestionTasks[displayRepo.url] || null : null;
+    const activeIndexingTask = displayRepo ? indexingTasks[displayRepo.url] || null : null;
+
+    const handleStartSemanticIndexing = async () => {
+        if (!displayRepo?.url) return;
+        setIndexTriggerError(null);
+        setIsStartingIndex(true);
+        try {
+            await triggerSemanticIndexing(displayRepo.url);
+        } catch (err) {
+            setIndexTriggerError(
+                err?.response?.data?.detail || err?.message || "Failed to schedule semantic indexing."
+            );
+        } finally {
+            setIsStartingIndex(false);
+        }
+    };
+
     const overallStatus = getOverallStatus(displayRepo);
     const activeStageIndex = resolveStageIndex(displayRepo);
 
-    // â”€â”€â”€ Status badge helper â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+    // ─── Status badge helper ───────────────────────────────────────────────
     const getStatusBadge = (status) => {
         const s = (status || "").toLowerCase();
-        if (s === "ready" || s === "analyzed" || s === "completed")
+        if (s === "ready" || s === "analyzed" || s === "completed" || s === "success")
             return { variant: "success", label: "Completed", icon: CheckCircle2 };
-        if (s === "processing" || s === "indexing")
-            return { variant: "warning", label: "Processing", icon: Loader2, spin: true };
-        if (s === "failed" || s === "error")
+        if (s === "processing" || s === "indexing" || s === "started" || s === "progress" || s === "retry")
+            return { variant: "warning", label: status || "Processing", icon: Loader2, spin: true };
+        if (s === "failed" || s === "error" || s === "failure" || s === "revoked")
             return { variant: "danger", label: "Failed", icon: AlertTriangle };
         if (s === "pending")
             return { variant: "default", label: "Pending", icon: Clock };
@@ -147,14 +181,7 @@ function Ingestion() {
     const statusBadge = getStatusBadge(displayRepo?.status);
     const StatusBadgeIcon = statusBadge.icon;
 
-    // â”€â”€â”€ Loading state (initial) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
-    const [isInitLoading, setIsInitLoading] = useState(true);
-    useEffect(() => {
-        const t = setTimeout(() => setIsInitLoading(false), 400);
-        return () => clearTimeout(t);
-    }, []);
-
-    if (isInitLoading) {
+    if (isLoading && !hasLoaded) {
         return (
             <div className="ingestion-page-container">
                 <div className="cs-card" style={{ padding: "40px" }}>
@@ -412,17 +439,148 @@ function Ingestion() {
                     )}
                 </div>
 
-                {/* â”€â”€â”€ Error detail for failed state â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
+                {/* Error detail for failed state */}
                 {overallStatus === "failed" && (
                     <div className="ing-error-box">
                         <AlertTriangle size={16} />
                         <div className="ing-error-text">
                             <span className="ing-error-title">Processing Failed</span>
                             <span className="ing-error-msg">
-                                {displayRepo.lastIndexed || "An error occurred during repository analysis. Check the repository configuration and try again."}
+                                {activeIngestionTask?.error || displayRepo.lastIndexed || "An error occurred during repository analysis. Check the repository configuration and try again."}
                             </span>
                         </div>
                     </div>
+                )}
+
+                {/* Independent Graph Ingestion Task Metadata */}
+                {activeIngestionTask && (
+                    <div style={{ marginTop: "14px", paddingTop: "12px", borderTop: "1px solid var(--card-border)" }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px", marginBottom: "8px", flexWrap: "wrap" }}>
+                            <span style={{ fontSize: "12px", fontWeight: 600, color: "var(--text-primary)" }}>
+                                Graph Ingestion Task
+                            </span>
+                            <span className="font-mono" style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                                {activeIngestionTask.taskId}
+                            </span>
+                        </div>
+                        <div className="ing-detail-grid">
+                            <div className="ing-detail-item">
+                                <span className="ing-detail-label">Task Status</span>
+                                <span className="ing-detail-value font-mono">{activeIngestionTask.status}</span>
+                            </div>
+                            {activeIngestionTask.updatedAt && (
+                                <div className="ing-detail-item">
+                                    <span className="ing-detail-label">Updated</span>
+                                    <span className="ing-detail-value font-mono">{activeIngestionTask.updatedAt}</span>
+                                </div>
+                            )}
+                            {activeIngestionTask.pollError && (
+                                <div className="ing-detail-item ing-detail-full">
+                                    <span className="ing-detail-label">Polling Error</span>
+                                    <span className="ing-detail-value" style={{ color: "var(--danger)" }}>
+                                        {activeIngestionTask.pollError}
+                                    </span>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                )}
+            </Card>
+
+            {/* ─── Independent Semantic Indexing Task ──────────────────────── */}
+            <Card className="ing-detail-card cs-card--indigo">
+                <div className="ing-detail-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "12px", flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                        <Database size={16} color="var(--primary)" />
+                        <h2 className="ing-detail-title">Semantic Indexing (Independent Task)</h2>
+                    </div>
+                    <Button
+                        variant="primary"
+                        size="sm"
+                        icon={isStartingIndex ? Loader2 : RefreshCw}
+                        disabled={isStartingIndex || overallStatus !== "completed"}
+                        onClick={handleStartSemanticIndexing}
+                    >
+                        {isStartingIndex ? "Scheduling..." : "Start Semantic Indexing"}
+                    </Button>
+                </div>
+
+                {indexTriggerError && (
+                    <div className="ing-error-box" style={{ marginTop: 0, marginBottom: "12px" }}>
+                        <AlertTriangle size={16} />
+                        <div className="ing-error-text">
+                            <span className="ing-error-title">Indexing Schedule Failed</span>
+                            <span className="ing-error-msg">{indexTriggerError}</span>
+                        </div>
+                    </div>
+                )}
+
+                {activeIndexingTask ? (
+                    <div className="ing-detail-grid">
+                        <div className="ing-detail-item">
+                            <span className="ing-detail-label">Task ID</span>
+                            <span className="ing-detail-value font-mono" style={{ fontSize: "11.5px", wordBreak: "break-all" }}>
+                                {activeIndexingTask.taskId}
+                            </span>
+                        </div>
+                        <div className="ing-detail-item">
+                            <span className="ing-detail-label">Status</span>
+                            <span className="ing-detail-value font-mono">
+                                {activeIndexingTask.status}
+                            </span>
+                        </div>
+                        {activeIndexingTask.filesScanned != null && (
+                            <div className="ing-detail-item">
+                                <span className="ing-detail-label">Files Scanned</span>
+                                <span className="ing-detail-value">{activeIndexingTask.filesScanned}</span>
+                            </div>
+                        )}
+                        {activeIndexingTask.filesIndexed != null && (
+                            <div className="ing-detail-item">
+                                <span className="ing-detail-label">Files Indexed</span>
+                                <span className="ing-detail-value">{activeIndexingTask.filesIndexed}</span>
+                            </div>
+                        )}
+                        {activeIndexingTask.chunksIndexed != null && (
+                            <div className="ing-detail-item">
+                                <span className="ing-detail-label">Chunks Indexed</span>
+                                <span className="ing-detail-value">{activeIndexingTask.chunksIndexed}</span>
+                            </div>
+                        )}
+                        {activeIndexingTask.failedFiles != null && (
+                            <div className="ing-detail-item">
+                                <span className="ing-detail-label">Failed Files</span>
+                                <span className="ing-detail-value">{activeIndexingTask.failedFiles}</span>
+                            </div>
+                        )}
+                        {activeIndexingTask.retryCount != null && (
+                            <div className="ing-detail-item">
+                                <span className="ing-detail-label">Retries</span>
+                                <span className="ing-detail-value">{activeIndexingTask.retryCount}</span>
+                            </div>
+                        )}
+                        {activeIndexingTask.error && (
+                            <div className="ing-detail-item ing-detail-full">
+                                <span className="ing-detail-label">Error</span>
+                                <span className="ing-detail-value" style={{ color: "var(--danger)" }}>
+                                    {activeIndexingTask.error}
+                                </span>
+                            </div>
+                        )}
+                        {activeIndexingTask.pollError && (
+                            <div className="ing-detail-item ing-detail-full">
+                                <span className="ing-detail-label">Polling Error</span>
+                                <span className="ing-detail-value" style={{ color: "var(--danger)" }}>
+                                    {activeIndexingTask.pollError}
+                                </span>
+                            </div>
+                        )}
+                    </div>
+                ) : (
+                    <span style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                        No active semantic indexing task for this repository. Indexing runs separately via{" "}
+                        <code className="font-mono">POST /api/v1/repos/index</code> and is polled independently from graph ingestion.
+                    </span>
                 )}
             </Card>
 

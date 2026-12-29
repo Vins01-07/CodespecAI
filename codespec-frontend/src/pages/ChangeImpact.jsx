@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import useRepositoryStore from "../store/repositoryStore";
 import impactApi from "../services/impactApi";
+import { getApiErrorMessage } from "../services/api";
 import ImpactInput from "../components/impact/ImpactInput";
 import ImpactResult from "../components/impact/ImpactResult";
 import ImpactGraph from "../components/impact/ImpactGraph";
@@ -22,18 +23,22 @@ import Loading from "../components/common/Loading";
 import EmptyState from "../components/common/EmptyState";
 
 export function ChangeImpact() {
-    const { activeRepository, repositories, setActiveRepository } = useRepositoryStore();
+    const { activeRepository, repositories, setActiveRepository, fetchRepositories, hasLoaded } = useRepositoryStore();
     const readyRepositories = repositories.filter((r) => r.status === "Ready");
     const currentRepo = activeRepository?.status === "Ready" ? activeRepository : readyRepositories[0] || activeRepository;
 
     const [target, setTarget] = useState("");
-    const [changeType, setChangeType] = useState("modify");
+    const [changeType, setChangeType] = useState("function"); // maps to backend entity_kind: "function" | "class" | "file"
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState(null);
     const [result, setResult] = useState(null);
     const [viewMode, setViewMode] = useState("split"); // "split" | "graph" | "details"
 
-    const suggestedTargets = impactApi.getSuggestedTargets();
+    useEffect(() => {
+        if (!hasLoaded) {
+            fetchRepositories();
+        }
+    }, [hasLoaded, fetchRepositories]);
 
     const handleRepoChange = (e) => {
         const repoId = e.target.value;
@@ -45,31 +50,28 @@ export function ChangeImpact() {
 
     const handleAnalyze = async () => {
         if (!target.trim()) return;
+        if (!currentRepo?.url) {
+            setError("Please select an ingested repository before running impact analysis.");
+            return;
+        }
 
         setIsLoading(true);
         setError(null);
 
         try {
             const data = await impactApi.analyzeImpact({
-                target: target.trim(),
-                repoId: currentRepo?.id,
-                changeType,
+                repo_url: currentRepo.url,
+                entity_kind: changeType,
+                entity_id: target.trim(),
             });
             setResult(data);
         } catch (err) {
-            console.error("Impact analysis failed:", err);
-            setError(err.message || "Failed to compute change impact analysis. Please try again.");
+            setError(getApiErrorMessage(err, "Failed to compute change impact analysis."));
+            setResult(null);
         } finally {
             setIsLoading(false);
         }
     };
-
-    // Auto-select first preset on mount if target is empty for instant exploration
-    useEffect(() => {
-        if (!target && suggestedTargets.length > 0) {
-            setTarget(suggestedTargets[0].target);
-        }
-    }, []);
 
     return (
         <div
@@ -214,7 +216,7 @@ export function ChangeImpact() {
                 setChangeType={setChangeType}
                 onSubmit={handleAnalyze}
                 isLoading={isLoading}
-                suggestedTargets={suggestedTargets}
+                suggestedTargets={[]}
             />
 
             {/* Error Banner */}

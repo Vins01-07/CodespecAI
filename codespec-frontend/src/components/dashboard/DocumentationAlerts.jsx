@@ -1,35 +1,17 @@
 import { Link } from "react-router-dom";
-import { AlertTriangle, AlertCircle, ArrowRight, ShieldAlert } from "lucide-react";
+import { AlertTriangle, AlertCircle, Info, ArrowRight, ShieldAlert } from "lucide-react";
 import Card from "../common/Card";
 import Badge from "../common/Badge";
 
 const defaultAlerts = [
     {
         id: "alert-1",
-        type: "warning",
-        title: "Missing API Documentation",
-        module: "/api/v1/graph/export",
-        detail: "Endpoint lacks OpenAPI response model annotations",
-        severity: "warning",
-        time: "10m ago",
-    },
-    {
-        id: "alert-2",
-        type: "danger",
-        title: "Undocumented Core Function",
-        module: "compute_impact_vector()",
-        detail: "0 docstrings in AST dependency engine",
-        severity: "danger",
-        time: "32m ago",
-    },
-    {
-        id: "alert-3",
-        type: "warning",
-        title: "Outdated Module Spec",
-        module: "AuthMiddleware",
-        detail: "Signature modified 4 days ago without spec update",
-        severity: "warning",
-        time: "2h ago",
+        type: "info",
+        title: "Documentation Sync Not Implemented",
+        module: "POST /api/v1/chat/sync-docs",
+        detail: "Module 3 Active Documentation Sync returns HTTP 501 until implemented on the backend.",
+        severity: "info",
+        time: "Live status",
     },
 ];
 
@@ -54,10 +36,11 @@ function DocumentationAlerts({ alerts = defaultAlerts }) {
             <div className="alerts-list">
                 {alerts.map((alert) => {
                     const isDanger = alert.severity === "danger";
-                    const Icon = isDanger ? AlertCircle : AlertTriangle;
-                    const accentColor = isDanger ? "var(--bright-red)" : "#F59E0B";
-                    const bgTint = isDanger ? "rgba(255, 53, 72, 0.12)" : "rgba(245, 158, 11, 0.12)";
-                    const borderTint = isDanger ? "rgba(255, 53, 72, 0.3)" : "rgba(245, 158, 11, 0.3)";
+                    const isInfo = alert.severity === "info";
+                    const Icon = isDanger ? AlertCircle : isInfo ? Info : AlertTriangle;
+                    const accentColor = isDanger ? "var(--bright-red)" : isInfo ? "#168CA3" : "#F59E0B";
+                    const bgTint = isDanger ? "rgba(255, 53, 72, 0.12)" : isInfo ? "rgba(22, 140, 163, 0.12)" : "rgba(245, 158, 11, 0.12)";
+                    const borderTint = isDanger ? "rgba(255, 53, 72, 0.3)" : isInfo ? "rgba(22, 140, 163, 0.3)" : "rgba(245, 158, 11, 0.3)";
 
                     return (
                         <div key={alert.id} className="alert-item">

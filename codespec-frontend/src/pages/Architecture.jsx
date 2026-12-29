@@ -17,7 +17,7 @@ import ArchitectureGraph from "../components/architecture/ArchitectureGraph";
 import Badge from "../components/common/Badge";
 
 function Architecture() {
-    const { activeRepository, repositories, setActiveRepository } = useRepositoryStore();
+    const { activeRepository, repositories, setActiveRepository, fetchRepositories, hasLoaded } = useRepositoryStore();
     const {
         graphData,
         selectedNode,
@@ -33,15 +33,21 @@ function Architecture() {
     const currentRepo = activeRepository?.status === "Ready" ? activeRepository : readyRepositories[0] || activeRepository;
 
     useEffect(() => {
-        if (currentRepo?.id) {
-            fetchGraph(currentRepo.id);
-        } else {
-            fetchGraph();
+        if (!hasLoaded) {
+            fetchRepositories();
         }
-    }, [currentRepo?.id, fetchGraph]);
+    }, [hasLoaded, fetchRepositories]);
+
+    useEffect(() => {
+        if (currentRepo?.url && currentRepo?.status === "Ready") {
+            fetchGraph(currentRepo.url);
+        } else {
+            fetchGraph(null);
+        }
+    }, [currentRepo?.url, currentRepo?.status, fetchGraph]);
 
     const handleRefresh = () => {
-        fetchGraph(currentRepo?.id);
+        fetchGraph(currentRepo?.url);
     };
 
     const handleRepoChange = (e) => {
@@ -53,16 +59,22 @@ function Architecture() {
         }
     };
 
-    // Calculate quick high-level summary metrics
+    // Calculate quick high-level summary metrics from ArchitectureResponse.summary or nodes
     const totalNodes = graphData?.nodes?.length || 0;
-    const totalEdges = graphData?.edges?.length || 0;
-    const serviceCount = graphData?.nodes?.filter((n) => n.type === "service").length || 0;
-    const storageCount = graphData?.nodes?.filter((n) => n.type === "database" || n.type === "cache").length || 0;
+    const totalEdges = graphData?.summary?.edges ?? graphData?.edges?.length ?? 0;
+    const fileCount =
+        graphData?.summary?.files ??
+        graphData?.nodes?.filter((n) => n.type === "file").length ??
+        0;
+    const symbolCount =
+        graphData?.summary != null
+            ? (graphData.summary.classes || 0) + (graphData.summary.functions || 0)
+            : graphData?.nodes?.filter((n) => n.type === "class" || n.type === "function").length ?? 0;
 
     const statCards = [
         { label: "Nodes", value: totalNodes, Icon: Layers, accent: "violet" },
-        { label: "Services", value: serviceCount, Icon: Server, accent: "blue" },
-        { label: "Storage & Cache", value: storageCount, Icon: Database, accent: "teal" },
+        { label: "Files", value: fileCount, Icon: Server, accent: "blue" },
+        { label: "Classes & Functions", value: symbolCount, Icon: Database, accent: "teal" },
         { label: "Dependency Edges", value: totalEdges, Icon: Share2, accent: "pink" },
     ];
 
@@ -237,7 +249,7 @@ function Architecture() {
                 <ArchitectureGraph
                     graphData={graphData}
                     selectedNode={selectedNodeDetails || selectedNode}
-                    onSelectNode={(node) => selectNode(node, currentRepo?.id)}
+                    onSelectNode={(node) => selectNode(node, currentRepo?.url)}
                     onClearSelection={clearSelection}
                     isLoading={isLoading}
                     error={error}

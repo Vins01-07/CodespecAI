@@ -32,7 +32,7 @@ import Card from "../components/common/Card";
 import Badge from "../components/common/Badge";
 
 function Dependencies() {
-    const { activeRepository, repositories, setActiveRepository } = useRepositoryStore();
+    const { activeRepository, repositories, setActiveRepository, fetchRepositories, hasLoaded } = useRepositoryStore();
     const {
         graphData,
         selectedNode,
@@ -53,15 +53,21 @@ function Dependencies() {
     const currentRepo = activeRepository?.status === "Ready" ? activeRepository : readyRepositories[0] || activeRepository;
 
     useEffect(() => {
-        if (currentRepo?.id) {
-            fetchGraph(currentRepo.id);
-        } else {
-            fetchGraph();
+        if (!hasLoaded) {
+            fetchRepositories();
         }
-    }, [currentRepo?.id, fetchGraph]);
+    }, [hasLoaded, fetchRepositories]);
+
+    useEffect(() => {
+        if (currentRepo?.url && currentRepo?.status === "Ready") {
+            fetchGraph(currentRepo.url);
+        } else {
+            fetchGraph(null);
+        }
+    }, [currentRepo?.url, currentRepo?.status, fetchGraph]);
 
     const handleRefresh = () => {
-        fetchGraph(currentRepo?.id);
+        fetchGraph(currentRepo?.url);
     };
 
     const handleRepoChange = (e) => {
@@ -219,7 +225,7 @@ function Dependencies() {
         }
         const target = graphData?.nodes?.find((n) => n.id === nodeId);
         if (target) {
-            selectNode(target, currentRepo?.id);
+            selectNode(target, currentRepo?.url);
         }
     };
 
@@ -776,7 +782,7 @@ function Dependencies() {
                         <ArchitectureGraph
                             graphData={focusedGraphData}
                             selectedNode={activeNode}
-                            onSelectNode={(node) => selectNode(node, currentRepo?.id)}
+                            onSelectNode={(node) => selectNode(node, currentRepo?.url)}
                             onClearSelection={clearSelection}
                             isLoading={isLoading}
                             error={error}

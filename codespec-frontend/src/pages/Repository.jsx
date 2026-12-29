@@ -1,11 +1,12 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import {
     Plus,
     FolderGit2,
     CheckCircle2,
     Loader2,
     Layers,
-    Filter,
+    RefreshCw,
+    AlertCircle,
 } from "lucide-react";
 import Button from "../components/common/Button";
 import Modal from "../components/common/Modal";
@@ -15,7 +16,11 @@ import useRepositoryStore from "../store/repositoryStore";
 
 function Repository() {
     const [isAddModalOpen, setIsAddModalOpen] = useState(false);
-    const { repositories, activeRepository } = useRepositoryStore();
+    const { repositories, activeRepository, fetchRepositories, isLoading, error } = useRepositoryStore();
+
+    useEffect(() => {
+        fetchRepositories();
+    }, [fetchRepositories]);
 
     // Quick stats calculations
     const totalRepos = repositories.length;
@@ -38,9 +43,14 @@ function Repository() {
                 </div>
 
                 <div className="header-actions">
-                    <button className="filter-pill-btn" type="button">
-                        <Filter size={13} />
-                        <span>Filter</span>
+                    <button
+                        className="filter-pill-btn"
+                        type="button"
+                        onClick={fetchRepositories}
+                        disabled={isLoading}
+                    >
+                        <RefreshCw size={13} className={isLoading ? "animate-spin" : ""} />
+                        <span>Refresh</span>
                     </button>
 
                     <Button
@@ -52,6 +62,27 @@ function Repository() {
                     </Button>
                 </div>
             </header>
+
+            {error && (
+                <div
+                    className="cs-card"
+                    style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "10px",
+                        padding: "12px 16px",
+                        borderColor: "rgba(255, 53, 72, 0.35)",
+                        color: "var(--danger)",
+                        fontSize: "12.5px",
+                    }}
+                >
+                    <AlertCircle size={16} />
+                    <span style={{ flex: 1 }}>{error}</span>
+                    <Button variant="default" size="sm" onClick={fetchRepositories}>
+                        Retry
+                    </Button>
+                </div>
+            )}
 
             {/* Quick Stats Summary Bar */}
             <section className="repo-stats-bar" aria-label="Repository Summary Stats">
@@ -72,7 +103,7 @@ function Repository() {
                     <div className="stat-pill-content">
                         <span className="stat-pill-label">Active Workspace</span>
                         <span className="stat-pill-val font-mono stat-pill-active-name" title={activeRepository?.name}>
-                            {activeRepository?.name || "CodeSpec-Core-Engine"}
+                            {activeRepository?.name || "None selected"}
                         </span>
                     </div>
                 </div>

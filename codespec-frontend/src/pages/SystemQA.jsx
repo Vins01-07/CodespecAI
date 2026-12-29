@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import useRepositoryStore from "../store/repositoryStore";
 import chatApi from "../services/chatApi";
+import { getApiErrorMessage } from "../services/api";
 import Badge from "../components/common/Badge";
 import IridescentOrb from "../components/chat/IridescentOrb";
 
@@ -106,19 +107,28 @@ function CodeSnippet({ snippet, language }) {
     );
 }
 
-// Source Reference Card
+// Source Reference Card (aligned with ChatSource: { file_path, symbols, start_line, end_line })
 function SourceCard({ source, index }) {
     const [expanded, setExpanded] = useState(false);
     const [copied, setCopied] = useState(false);
 
-    if (!source?.file) return null;
+    const filePath = source?.file_path || source?.file;
+    if (!filePath) return null;
 
-    const lineText = source.line
-        ? source.endLine && source.endLine !== source.line
-            ? `:${source.line}-${source.endLine}`
-            : `:${source.line}`
+    const startLine = source.start_line ?? source.line ?? null;
+    const endLine = source.end_line ?? source.endLine ?? null;
+    const symbols = Array.isArray(source.symbols)
+        ? source.symbols.filter(Boolean)
+        : source.symbol
+        ? [source.symbol]
+        : [];
+
+    const lineText = startLine
+        ? endLine && endLine !== startLine
+            ? `:${startLine}-${endLine}`
+            : `:${startLine}`
         : "";
-    const fullRef = `${source.file}${lineText}`;
+    const fullRef = `${filePath}${lineText}`;
 
     const handleCopy = (e) => {
         e.stopPropagation();
@@ -130,7 +140,7 @@ function SourceCard({ source, index }) {
     return (
         <div className="source-ref-card">
             <div
-                onClick={() => setExpanded((prev) => !prev)}
+                onClick={() => source.snippet && setExpanded((prev) => !prev)}
                 className="source-ref-header"
             >
                 <div style={{ display: "flex", alignItems: "center", gap: "6px", minWidth: 0 }}>
@@ -139,7 +149,7 @@ function SourceCard({ source, index }) {
                     </span>
                     <FileCode size={13} style={{ color: "var(--bright-red)", flexShrink: 0 }} />
                     <span className="source-file-path font-mono">
-                        {source.file}
+                        {filePath}
                     </span>
                     {lineText && (
                         <span className="source-line-num font-mono">
@@ -149,10 +159,10 @@ function SourceCard({ source, index }) {
                 </div>
 
                 <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
-                    {source.module && (
+                    {symbols.length > 0 && (
                         <span className="source-module-badge font-mono">
                             <Layers size={10} />
-                            {source.module}
+                            {symbols.join(", ")}
                         </span>
                     )}
 
@@ -183,6 +193,8 @@ function SourceCard({ source, index }) {
 // Message Bubble
 function MessageBubble({ message }) {
     const isUser = message.role === "user";
+    const isNotImplemented = message.status === 501 || message.notImplemented;
+    const isError = message.isError;
 
     return (
         <div className={`chat-message-row ${isUser ? "user-row" : "assistant-row"}`}>
@@ -201,17 +213,45 @@ function MessageBubble({ message }) {
                     <span className="chat-sender-name">
                         {isUser ? "You" : "CodeSpec AI"}
                     </span>
-                    {!isUser && (
+                    {!isUser && isNotImplemented && (
+                        <Badge variant="warning" className="ai-core-badge font-mono">
+                            HTTP 501 NOT IMPLEMENTED
+                        </Badge>
+                    )}
+                    {!isUser && isError && !isNotImplemented && (
+                        <Badge variant="danger" className="ai-core-badge font-mono">
+                            REQUEST FAILED
+                        </Badge>
+                    )}
+                    {!isUser && !isNotImplemented && !isError && (
                         <Badge variant="primary" className="ai-core-badge font-mono">
-                            INTELLIGENCE AGENT
+                            {message.model || "INTELLIGENCE AGENT"}
                         </Badge>
                     )}
                 </div>
 
-                <div className={`chat-bubble-card ${isUser ? "user-bubble" : "assistant-bubble"}`}>
-                    <div className="chat-bubble-text">
+                <div
+                    className={`chat-bubble-card ${isUser ? "user-bubble" : "assistant-bubble"}`}
+                    style={
+                        isNotImplemented
+                            ? { borderColor: "rgba(245, 158, 11, 0.45)", background: "rgba(245, 158, 11, 0.08)" }
+                            : isError
+                            ? { borderColor: "rgba(255, 53, 72, 0.45)", background: "rgba(255, 53, 72, 0.08)" }
+                            : undefined
+                    }
+                >
+                    <div className="chat-bubble-text" style={{ whiteSpace: "pre-wrap" }}>
                         {message.content}
                     </div>
+
+                    {message.retrieval && (
+                        <div className="chat-sources-block">
+                            <span className="chat-sources-heading font-mono">
+                                RETRIEVAL SUMMARY: {message.retrieval.qdrant_results ?? 0} Qdrant chunks · {message.retrieval.neo4j_results ?? 0} Neo4j paths
+                                {message.complete === false ? ` · truncated (${message.completion_reason || "incomplete"})` : ""}
+                            </span>
+                        </div>
+                    )}
 
                     {/* Sources section */}
                     {message.sources && message.sources.length > 0 && (
@@ -233,11 +273,10 @@ function MessageBubble({ message }) {
 }
 
 function SystemQA() {
-    const { activeRepository, repositories, setActiveRepository } = useRepositoryStore();
+    const { activeRepository, repositories, setActiveRepository, fetchRepositories, hasLoaded } = useRepositoryStore();
     const [messages, setMessages] = useState([]);
     const [inputValue, setInputValue] = useState("");
     const [isLoading, setIsLoading] = useState(false);
-    const [conversationId, setConversationId] = useState(null);
 
     const readyRepositories = repositories.filter((r) => r.status === "Ready");
     const currentRepo = activeRepository?.status === "Ready" ? activeRepository : readyRepositories[0] || activeRepository;
@@ -247,6 +286,12 @@ function SystemQA() {
     const messagesEndRef = useRef(null);
 
     const hasMessages = messages.length > 0;
+
+    useEffect(() => {
+        if (!hasLoaded) {
+            fetchRepositories();
+        }
+    }, [hasLoaded, fetchRepositories]);
 
     const scrollToBottom = () => {
         messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -263,13 +308,11 @@ function SystemQA() {
         const found = repositories.find((r) => r.id === repoId);
         if (found) {
             setActiveRepository(found);
-            setConversationId(null);
         }
     };
 
     const handleResetToHero = () => {
         setMessages([]);
-        setConversationId(null);
         setInputValue("");
         setTimeout(() => {
             heroInputRef.current?.focus();
@@ -290,32 +333,70 @@ function SystemQA() {
 
             setMessages((prev) => [...prev, userMessage]);
             setInputValue("");
+
+            if (!currentRepo?.url) {
+                setMessages((prev) => [
+                    ...prev,
+                    {
+                        id: `msg-${Date.now()}-error`,
+                        role: "assistant",
+                        isError: true,
+                        content: "Please select an ingested repository before asking a question.",
+                        sources: [],
+                        timestamp: Date.now(),
+                    },
+                ]);
+                return;
+            }
+
             setIsLoading(true);
 
             try {
-                const response = await chatApi.ask(question, {
-                    repoId: currentRepo?.id,
-                    conversationId,
+                const response = await chatApi.ask({
+                    repository_url: currentRepo.url,
+                    question,
                 });
 
-                if (response.conversation_id) {
-                    setConversationId(response.conversation_id);
+                if (response?.notImplemented || response?.status === 501) {
+                    setMessages((prev) => [
+                        ...prev,
+                        {
+                            id: `msg-${Date.now()}-501`,
+                            role: "assistant",
+                            notImplemented: true,
+                            status: 501,
+                            content:
+                                response.message ||
+                                "POST /api/v1/chat/ask returned HTTP 501 (Not Implemented). No answer was generated.",
+                            sources: [],
+                            timestamp: Date.now(),
+                        },
+                    ]);
+                    return;
                 }
 
                 const aiMessage = {
                     id: `msg-${Date.now()}-ai`,
                     role: "assistant",
                     content: response.answer || "No response received.",
-                    sources: response.sources || [],
+                    sources: Array.isArray(response.sources) ? response.sources : [],
+                    retrieval: response.retrieval || null,
+                    model: response.model || null,
+                    complete: response.complete,
+                    completion_reason: response.completion_reason || null,
                     timestamp: Date.now(),
                 };
                 setMessages((prev) => [...prev, aiMessage]);
             } catch (err) {
-                console.error("Chat API error:", err);
                 const errorMessage = {
                     id: `msg-${Date.now()}-error`,
                     role: "assistant",
-                    content: "I encountered a problem processing your request. Please check that the backend is reachable.",
+                    isError: true,
+                    status: err?.response?.status ?? null,
+                    content: getApiErrorMessage(
+                        err,
+                        "Chat request failed. Verify the backend and LLM service are running."
+                    ),
                     sources: [],
                     timestamp: Date.now(),
                 };
@@ -324,7 +405,7 @@ function SystemQA() {
                 setIsLoading(false);
             }
         },
-        [inputValue, isLoading, currentRepo?.id, conversationId]
+        [inputValue, isLoading, currentRepo?.url]
     );
 
     const handleKeyDown = (e) => {

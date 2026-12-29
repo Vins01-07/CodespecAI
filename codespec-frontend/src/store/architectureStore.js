@@ -1,7 +1,8 @@
 import { create } from "zustand";
 import architectureApi from "../services/architectureAPI";
+import { getApiErrorMessage } from "../services/api";
 
-export const useArchitectureStore = create((set, get) => ({
+export const useArchitectureStore = create((set) => ({
     graphData: null,
     selectedNode: null,
     selectedNodeDetails: null,
@@ -19,23 +20,31 @@ export const useArchitectureStore = create((set, get) => ({
 
     clearSelection: () => set({ selectedNode: null, selectedNodeDetails: null }),
 
-    fetchGraph: async (repoId = null) => {
+    fetchGraph: async (repoUrl = null, options = {}) => {
+        if (!repoUrl) {
+            set({ graphData: null, isLoading: false, error: null });
+            return null;
+        }
+
         set({ isLoading: true, error: null });
         try {
-            const data = await architectureApi.getGraph(repoId);
+            const data = await architectureApi.getGraph(repoUrl, options);
             set({ graphData: data, isLoading: false });
             return data;
         } catch (err) {
-            console.error("Failed to load architecture graph:", err);
             set({
-                error: "Failed to load architecture graph. Please check network connectivity or backend service.",
+                graphData: null,
+                error: getApiErrorMessage(
+                    err,
+                    "Failed to load architecture graph. Verify the backend is running and the repository is ingested."
+                ),
                 isLoading: false,
             });
             return null;
         }
     },
 
-    selectNode: async (node, repoId = null) => {
+    selectNode: async (node, repoUrl = null) => {
         if (!node) {
             set({ selectedNode: null, selectedNodeDetails: null });
             return;
@@ -44,14 +53,12 @@ export const useArchitectureStore = create((set, get) => ({
         set({ selectedNode: node, isLoadingDetails: true });
 
         try {
-            const details = await architectureApi.getNodeDetails(node.id, repoId);
-            // Merge available details while preserving any existing node data
+            const details = await architectureApi.getNodeDetails(node, repoUrl);
             set({
                 selectedNodeDetails: details ? { ...node, ...details } : node,
                 isLoadingDetails: false,
             });
-        } catch (err) {
-            console.warn("Could not fetch remote node details, using local data", err);
+        } catch {
             set({ selectedNodeDetails: node, isLoadingDetails: false });
         }
     },

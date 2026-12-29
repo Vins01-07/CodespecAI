@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback } from "react";
+import { useState, useMemo, useCallback, useEffect } from "react";
 import {
     ReactFlow,
     Background,
@@ -240,6 +240,14 @@ function ImpactGraphInner({ graphData, onSelectNode }) {
     const [nodes, setNodes, onNodesChange] = useNodesState(initialNodes);
     const [edges, setEdges, onEdgesChange] = useEdgesState(initialEdges);
     const [selectedNode, setSelectedNode] = useState(null);
+
+    useEffect(() => {
+        setNodes(initialNodes);
+    }, [initialNodes, setNodes]);
+
+    useEffect(() => {
+        setEdges(initialEdges);
+    }, [initialEdges, setEdges]);
 
     const handleNodeClick = useCallback(
         (event, node) => {

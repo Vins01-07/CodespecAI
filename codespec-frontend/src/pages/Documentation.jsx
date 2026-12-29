@@ -20,7 +20,7 @@ import EmptyState from "../components/common/EmptyState";
 import Button from "../components/common/Button";
 
 function Documentation() {
-    const { activeRepository, repositories, setActiveRepository } = useRepositoryStore();
+    const { activeRepository, repositories, setActiveRepository, fetchRepositories, hasLoaded } = useRepositoryStore();
 
     // Data states
     const [documents, setDocuments] = useState([]);
@@ -31,6 +31,7 @@ function Documentation() {
     // UI & filter states
     const [isLoading, setIsLoading] = useState(true);
     const [isSyncing, setIsSyncing] = useState(false);
+    const [syncNotice, setSyncNotice] = useState(null);
     const [error, setError] = useState(null);
     const [activeTab, setActiveTab] = useState("all"); // "all" | "alerts" | "suggestions"
     const [searchQuery, setSearchQuery] = useState("");
@@ -39,7 +40,13 @@ function Documentation() {
 
     const readyRepositories = repositories.filter((r) => r.status === "Ready");
     const currentRepo = activeRepository?.status === "Ready" ? activeRepository : readyRepositories[0] || activeRepository;
-    const currentRepoId = currentRepo?.id;
+    const currentRepoUrl = currentRepo?.url;
+
+    useEffect(() => {
+        if (!hasLoaded) {
+            fetchRepositories();
+        }
+    }, [hasLoaded, fetchRepositories]);
 
     // Load documentation data from API
     const loadDocumentationData = useCallback(async () => {
@@ -47,9 +54,9 @@ function Documentation() {
         setError(null);
         try {
             const [docsRes, alertsRes, suggsRes] = await Promise.all([
-                documentationApi.getDocumentation(currentRepoId),
-                documentationApi.getDocumentationAlerts(currentRepoId),
-                documentationApi.getUpdateSuggestions(currentRepoId),
+                documentationApi.getDocumentation(currentRepoUrl),
+                documentationApi.getDocumentationAlerts(currentRepoUrl),
+                documentationApi.getUpdateSuggestions(currentRepoUrl),
             ]);
 
             const docItems = docsRes?.items || (Array.isArray(docsRes) ? docsRes : []);
@@ -72,16 +79,16 @@ function Documentation() {
         } finally {
             setIsLoading(false);
         }
-    }, [currentRepoId]);
+    }, [currentRepoUrl]);
 
     useEffect(() => {
         let isMounted = true;
         async function init() {
             try {
                 const [docsRes, alertsRes, suggsRes] = await Promise.all([
-                    documentationApi.getDocumentation(currentRepoId),
-                    documentationApi.getDocumentationAlerts(currentRepoId),
-                    documentationApi.getUpdateSuggestions(currentRepoId),
+                    documentationApi.getDocumentation(currentRepoUrl),
+                    documentationApi.getDocumentationAlerts(currentRepoUrl),
+                    documentationApi.getUpdateSuggestions(currentRepoUrl),
                 ]);
                 if (isMounted) {
                     const docItems = docsRes?.items || (Array.isArray(docsRes) ? docsRes : []);
@@ -112,15 +119,30 @@ function Documentation() {
         return () => {
             isMounted = false;
         };
-    }, [currentRepoId]);
+    }, [currentRepoUrl]);
 
     const handleSync = async () => {
         setIsSyncing(true);
+        setSyncNotice(null);
         try {
-            await documentationApi.syncDocumentation(currentRepo?.id);
-            await loadDocumentationData();
+            const res = await documentationApi.syncDocumentation(currentRepo?.url);
+            if (res?.notImplemented || res?.status === "not_implemented") {
+                setSyncNotice({
+                    type: "warning",
+                    text: res.message || "POST /api/v1/chat/sync-docs returned HTTP 501 (Not Implemented).",
+                });
+            } else {
+                setSyncNotice({
+                    type: "success",
+                    text: res?.message || "Documentation sync triggered.",
+                });
+                await loadDocumentationData();
+            }
         } catch (err) {
-            console.error("Failed to sync documentation:", err);
+            setSyncNotice({
+                type: "error",
+                text: err?.response?.data?.detail || err?.message || "Failed to sync documentation.",
+            });
         } finally {
             setIsSyncing(false);
         }
@@ -278,6 +300,29 @@ function Documentation() {
                     </span>
                 </div>
             </section>
+
+            {/* Sync Status Notice (surfaces HTTP 501 explicitly) */}
+            {syncNotice && (
+                <div
+                    className="doc-error-box"
+                    style={{
+                        borderColor:
+                            syncNotice.type === "warning"
+                                ? "rgba(245, 158, 11, 0.4)"
+                                : syncNotice.type === "success"
+                                ? "rgba(16, 185, 129, 0.4)"
+                                : "rgba(255, 53, 72, 0.4)",
+                    }}
+                >
+                    <AlertTriangle size={18} />
+                    <div className="error-content">
+                        <p style={{ margin: 0 }}>{syncNotice.text}</p>
+                    </div>
+                    <Button variant="secondary" onClick={() => setSyncNotice(null)}>
+                        Dismiss
+                    </Button>
+                </div>
+            )}
 
             {/* Loading & Error States */}
             {isLoading && (
