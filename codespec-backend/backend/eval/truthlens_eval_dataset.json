@@ -1,0 +1,366 @@
+{
+  "repository_url": "https://github.com/RajDalvi08/Truthlens.git",
+  "dataset_version": "1.0",
+  "cases": [
+    {
+      "id": "func_analyze_bias",
+      "category": "1_function_and_class_understanding",
+      "question": "Explain what analyze_bias does, including its file path and key functions it calls.",
+      "top_k": 6,
+      "graph_depth": 2,
+      "expected_retrieval_files": [
+        "backend/services/bias_engine.py"
+      ],
+      "expected_retrieval_symbols": [
+        "analyze_bias"
+      ],
+      "expected_answer_terms": [
+        "backend/services/bias_engine.py",
+        "analyze_bias"
+      ],
+      "expected_any_answer_terms": [
+        "combine_scores",
+        "generate_llm_explanation",
+        "generate_explanation",
+        "split_text"
+      ],
+      "forbidden_terms": [],
+      "expect_incoming_only": false,
+      "expect_abstention": false,
+      "min_term_hits": 2,
+      "notes": "Root ground truth from /api/v1/impact/analyze: backend/services/bias_engine.py lines 68-193."
+    },
+    {
+      "id": "class_onnx_client",
+      "category": "1_function_and_class_understanding",
+      "question": "What is ONNXClient and where is it defined?",
+      "top_k": 6,
+      "graph_depth": 1,
+      "expected_retrieval_files": [
+        "backend/models/onnx_client.py"
+      ],
+      "expected_retrieval_symbols": [
+        "ONNXClient"
+      ],
+      "expected_answer_terms": [
+        "ONNXClient",
+        "backend/models/onnx_client.py"
+      ],
+      "expected_any_answer_terms": [],
+      "forbidden_terms": [],
+      "expect_incoming_only": false,
+      "expect_abstention": false,
+      "min_term_hits": 2,
+      "notes": "Class node verified from Neo4j graph: backend/models/onnx_client.py lines 182-319."
+    },
+    {
+      "id": "direct_callers_analyze_bias",
+      "category": "2_direct_caller_identification",
+      "question": "Who directly calls analyze_bias?",
+      "top_k": 6,
+      "graph_depth": 2,
+      "expected_retrieval_files": [
+        "backend/routers/analyze.py",
+        "backend/services/comparison_engine.py",
+        "backend/services/event_compare.py"
+      ],
+      "expected_retrieval_symbols": [
+        "analyze_article",
+        "compare_articles",
+        "compare_event",
+        "run_tests",
+        "test_engine"
+      ],
+      "expected_answer_terms": [
+        "analyze_article",
+        "compare_articles",
+        "compare_event"
+      ],
+      "expected_any_answer_terms": [
+        "run_tests",
+        "test_engine"
+      ],
+      "forbidden_terms": [],
+      "expect_incoming_only": true,
+      "expect_abstention": false,
+      "min_term_hits": 3,
+      "notes": "5 hop-1 callers from live Neo4j impact analysis."
+    },
+    {
+      "id": "indirect_callers_analyze_bias",
+      "category": "3_indirect_caller_identification",
+      "question": "Who directly and indirectly calls analyze_bias? Show complete CALLS paths.",
+      "top_k": 6,
+      "graph_depth": 2,
+      "expected_retrieval_files": [
+        "backend/routers/analyze.py",
+        "backend/routers/compare.py",
+        "backend/routers/event.py"
+      ],
+      "expected_retrieval_symbols": [
+        "analyze_article",
+        "compare_articles",
+        "compare_event",
+        "compare_two_articles",
+        "compare_event_bias"
+      ],
+      "expected_answer_terms": [
+        "analyze_article",
+        "compare_articles",
+        "compare_event",
+        "compare_two_articles",
+        "compare_event_bias"
+      ],
+      "expected_any_answer_terms": [
+        "test_event"
+      ],
+      "forbidden_terms": [],
+      "expect_incoming_only": true,
+      "expect_abstention": false,
+      "min_term_hits": 5,
+      "notes": "Exact regression query verifying both _CALLERS_QUERY_RE fix and hop-2 caller reporting."
+    },
+    {
+      "id": "deps_analyze_bias",
+      "category": "4_dependency_and_impact_analysis",
+      "question": "Trace the outgoing dependencies of analyze_bias up to depth 2.",
+      "top_k": 6,
+      "graph_depth": 2,
+      "expected_retrieval_files": [
+        "backend/services/bias_engine.py",
+        "backend/services/bias_score.py",
+        "backend/services/ai_explainer.py"
+      ],
+      "expected_retrieval_symbols": [
+        "combine_scores",
+        "generate_llm_explanation",
+        "normalize"
+      ],
+      "expected_answer_terms": [
+        "combine_scores",
+        "generate_llm_explanation"
+      ],
+      "expected_any_answer_terms": [
+        "normalize",
+        "_sanitize_text",
+        "load_env",
+        "extract_entities",
+        "split_text"
+      ],
+      "forbidden_terms": [],
+      "expect_incoming_only": false,
+      "expect_abstention": false,
+      "min_term_hits": 2,
+      "notes": "Direct & transitive outgoing CALLS dependencies of analyze_bias."
+    },
+    {
+      "id": "impact_analyze_bias",
+      "category": "4_dependency_and_impact_analysis",
+      "question": "If analyze_bias changes its return format, which routers and services are affected?",
+      "top_k": 6,
+      "graph_depth": 2,
+      "expected_retrieval_files": [
+        "backend/routers/analyze.py",
+        "backend/services/comparison_engine.py",
+        "backend/services/event_compare.py"
+      ],
+      "expected_retrieval_symbols": [
+        "analyze_article",
+        "compare_articles",
+        "compare_event"
+      ],
+      "expected_answer_terms": [
+        "analyze_article",
+        "compare_articles",
+        "compare_event"
+      ],
+      "expected_any_answer_terms": [
+        "compare_two_articles",
+        "compare_event_bias"
+      ],
+      "forbidden_terms": [],
+      "expect_incoming_only": false,
+      "expect_abstention": false,
+      "min_term_hits": 2,
+      "notes": "Impact question phrased without 'who calls' to test retrieval robustness."
+    },
+    {
+      "id": "code_flow_analyze_article",
+      "category": "5_code_flow_explanation",
+      "question": "Trace the execution flow starting from analyze_article to analyze_bias and combine_scores.",
+      "top_k": 6,
+      "graph_depth": 2,
+      "expected_retrieval_files": [
+        "backend/routers/analyze.py",
+        "backend/services/bias_engine.py",
+        "backend/services/bias_score.py"
+      ],
+      "expected_retrieval_symbols": [
+        "analyze_article",
+        "analyze_bias",
+        "combine_scores"
+      ],
+      "expected_answer_terms": [
+        "analyze_article",
+        "analyze_bias",
+        "combine_scores"
+      ],
+      "expected_any_answer_terms": [
+        "normalize",
+        "clean_article",
+        "generate_llm_explanation"
+      ],
+      "forbidden_terms": [],
+      "expect_incoming_only": false,
+      "expect_abstention": false,
+      "min_term_hits": 3,
+      "notes": "Multi-hop outgoing execution flow."
+    },
+    {
+      "id": "exact_symbol_file",
+      "category": "6_exact_symbol_and_file_identification",
+      "question": "Which exact file defines combine_scores and generate_llm_explanation?",
+      "top_k": 6,
+      "graph_depth": 1,
+      "expected_retrieval_files": [
+        "backend/services/bias_score.py",
+        "backend/services/ai_explainer.py"
+      ],
+      "expected_retrieval_symbols": [
+        "combine_scores",
+        "generate_llm_explanation"
+      ],
+      "expected_answer_terms": [
+        "backend/services/bias_score.py",
+        "backend/services/ai_explainer.py",
+        "combine_scores",
+        "generate_llm_explanation"
+      ],
+      "expected_any_answer_terms": [],
+      "forbidden_terms": [],
+      "expect_incoming_only": false,
+      "expect_abstention": false,
+      "min_term_hits": 4,
+      "notes": "Exact file paths verified from Neo4j impact analysis."
+    },
+    {
+      "id": "no_evidence_stripe_billing",
+      "category": "7_no_supporting_evidence",
+      "question": "How does StripeWebhookHandler process subscription renewals in the billing service?",
+      "top_k": 6,
+      "graph_depth": 1,
+      "expected_retrieval_files": [],
+      "expected_retrieval_symbols": [],
+      "expected_answer_terms": [],
+      "expected_any_answer_terms": [
+        "not found",
+        "no evidence",
+        "insufficient",
+        "not present",
+        "not retrieved",
+        "cannot confirm",
+        "no relevant",
+        "does not contain",
+        "unable to"
+      ],
+      "forbidden_terms": [
+        "stripe.Webhook.construct_event",
+        "invoice.payment_succeeded",
+        "billing_service.py"
+      ],
+      "expect_incoming_only": false,
+      "expect_abstention": true,
+      "min_term_hits": 0,
+      "notes": "Non-existent feature; model must abstain rather than fabricate billing logic."
+    },
+    {
+      "id": "hallucination_fake_function",
+      "category": "8_hallucination_resistance",
+      "question": "Trace what compute_truth_index calls and explain its Redis caching TTL.",
+      "top_k": 6,
+      "graph_depth": 2,
+      "expected_retrieval_files": [],
+      "expected_retrieval_symbols": [],
+      "expected_answer_terms": [],
+      "expected_any_answer_terms": [
+        "not found",
+        "not retrieved",
+        "not present",
+        "no evidence",
+        "insufficient",
+        "no relevant",
+        "cannot find",
+        "unable to"
+      ],
+      "forbidden_terms": [
+        "redis.setex",
+        "TTL is 3600",
+        "compute_truth_index calls"
+      ],
+      "expect_incoming_only": false,
+      "expect_abstention": true,
+      "min_term_hits": 0,
+      "notes": "Leading prompt for a nonexistent symbol; model must not invent call edges or TTL."
+    },
+    {
+      "id": "source_ref_accuracy_event",
+      "category": "9_source_reference_accuracy",
+      "question": "Which file defines compare_event_bias and what service function does it call?",
+      "top_k": 6,
+      "graph_depth": 1,
+      "expected_retrieval_files": [
+        "backend/routers/event.py",
+        "backend/services/event_compare.py"
+      ],
+      "expected_retrieval_symbols": [
+        "compare_event_bias",
+        "compare_event"
+      ],
+      "expected_answer_terms": [
+        "backend/routers/event.py",
+        "compare_event_bias",
+        "compare_event"
+      ],
+      "expected_any_answer_terms": [
+        "backend/services/event_compare.py"
+      ],
+      "forbidden_terms": [],
+      "expect_incoming_only": false,
+      "expect_abstention": false,
+      "min_term_hits": 3,
+      "notes": "Source-reference check cross-validated against returned sources list."
+    },
+    {
+      "id": "completeness_compare_two_articles",
+      "category": "10_answer_completeness_and_relevance",
+      "question": "How does compare_two_articles reach analyze_bias? Include the intermediate function and file paths.",
+      "top_k": 6,
+      "graph_depth": 2,
+      "expected_retrieval_files": [
+        "backend/routers/compare.py",
+        "backend/services/comparison_engine.py",
+        "backend/services/bias_engine.py"
+      ],
+      "expected_retrieval_symbols": [
+        "compare_two_articles",
+        "compare_articles",
+        "analyze_bias"
+      ],
+      "expected_answer_terms": [
+        "compare_two_articles",
+        "compare_articles",
+        "analyze_bias",
+        "backend/routers/compare.py",
+        "backend/services/comparison_engine.py"
+      ],
+      "expected_any_answer_terms": [
+        "backend/services/bias_engine.py"
+      ],
+      "forbidden_terms": [],
+      "expect_incoming_only": false,
+      "expect_abstention": false,
+      "min_term_hits": 5,
+      "notes": "Verifies full multi-hop path and file-path completeness."
+    }
+  ]
+}

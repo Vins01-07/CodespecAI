@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections import defaultdict
 from uuid import uuid4
@@ -34,6 +35,9 @@ from app.models.retrieval import (
 
 logger = logging.getLogger(__name__)
 
+CALL_CHAIN_MAX_GRAPH_EVIDENCE = 50
+CALL_CHAIN_EXPAND_MIN_LIMIT = 200
+
 
 class RetrievalUnavailable(RuntimeError):
     """Raised when semantic or structural retrieval cannot be completed."""
@@ -50,6 +54,7 @@ class HybridRetrievalService:
         rrf_k: int = 60,
         semantic_weight: float = 1.0,
         graph_weight: float = 1.0,
+        call_chain_max_graph_evidence: int = CALL_CHAIN_MAX_GRAPH_EVIDENCE,
     ) -> None:
         self.embedding_provider = embedding_provider
         self.vector_store = vector_store
@@ -59,6 +64,7 @@ class HybridRetrievalService:
         self.rrf_k = rrf_k
         self.semantic_weight = semantic_weight
         self.graph_weight = graph_weight
+        self.call_chain_max_graph_evidence = min(max(call_chain_max_graph_evidence, 1), 200)
 
     def search(
         self,
@@ -183,8 +189,20 @@ class HybridRetrievalService:
                 if graph_depth > 0 and call_chain_mode
                 else graph_depth
             )
+            expand_limit = (
+                min(max(top_k * 10, CALL_CHAIN_EXPAND_MIN_LIMIT), 500)
+                if call_chain_mode
+                else top_k * 10
+            )
+            expand_kwargs: dict[str, object] = {}
+            if call_chain_mode and self._expand_accepts_relationship_types():
+                expand_kwargs["relationship_types"] = ("CALLS",)
             graph_evidence = self.graph_retriever.expand(
-                repo_url, seed_ids, depth=effective_graph_depth, limit=top_k * 10
+                repo_url,
+                seed_ids,
+                depth=effective_graph_depth,
+                limit=expand_limit,
+                **expand_kwargs,
             )
             eligible_seed_set = set(seed_ids)
 
@@ -199,7 +217,14 @@ class HybridRetrievalService:
                     evidence for evidence in graph_evidence if _matches_seed(evidence)
                 ]
             graph_evidence = filter_graph_evidence(graph_evidence, query)
-            max_graph_evidence = max(top_k * 2, 10)
+            base_graph_limit = max(top_k * 2, 10)
+            if call_chain_mode:
+                max_graph_evidence = min(
+                    max(self.call_chain_max_graph_evidence, base_graph_limit),
+                    200,
+                )
+            else:
+                max_graph_evidence = base_graph_limit
             if len(graph_evidence) > max_graph_evidence:
                 if call_chain_mode and len(eligible_seed_set) >= 2:
                     bridge_paths = [
@@ -413,6 +438,18 @@ class HybridRetrievalService:
             self.cache.set(cache_key, response)
 
         return response
+
+    def _expand_accepts_relationship_types(self) -> bool:
+        try:
+            sig = inspect.signature(self.graph_retriever.expand)
+        except (TypeError, ValueError):
+            return False
+        params = sig.parameters
+        if "relationship_types" in params:
+            return True
+        return any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
+        )
 
     @staticmethod
     def _is_direct_outgoing_calls_path(path: RetrievalGraphPath) -> bool:

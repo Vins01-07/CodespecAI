@@ -129,6 +129,7 @@ def build_rag_context_with_evidence(
                 (item.start_line, item.end_line),
             )
 
+    graph_lines_truncated = False
     for evidence in graph_evidence_to_include:
         graph_key = (
             tuple(evidence.path.entity_ids),
@@ -161,10 +162,20 @@ def build_rag_context_with_evidence(
             f"at {location}."
         )
         if len(line) > remaining:
+            graph_lines_truncated = True
             break
         sections.append(line)
         remaining -= len(line)
         included_graph_evidence.append(evidence)
+
+    if graph_lines_truncated and not call_chain_summary:
+        truncation_notice = (
+            "\n- [Graph evidence truncated to fit context limit; "
+            "additional retrieved relationships were omitted.]"
+        )
+        if len(truncation_notice) <= remaining:
+            sections.append(truncation_notice)
+            remaining -= len(truncation_notice)
 
     summary_appended = False
     if call_chain_summary:
@@ -197,24 +208,60 @@ def _fit_call_chain_summary(
     """Build a CALLS summary that fits within max_summary_chars by dropping lower-priority evidence."""
     if max_summary_chars <= 0:
         return ""
+    is_caller_query = bool(_CALLERS_QUERY_RE.search(question))
+    expected_direction = "incoming" if is_caller_query else "outgoing"
+
+    def _matching_path_keys(items: list[GraphEvidence]) -> set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]]:
+        return {
+            (
+                tuple(ev.path.entity_ids),
+                tuple(ev.path.relationships),
+                tuple(ev.path.directions),
+            )
+            for ev in items
+            if (
+                _is_calls_path(ev)
+                and ev.path.directions
+                and all(direction == expected_direction for direction in ev.path.directions)
+                and len(ev.path.entity_ids) >= 2
+            )
+        }
+
+    total_matching = _matching_path_keys(graph_evidence)
+    if not total_matching:
+        return ""
+
     trimmed = list(graph_evidence)
     while trimmed:
         summary = _format_call_chain_summary(question, trimmed)
         if not summary:
             return ""
-        if len(summary) <= max_summary_chars:
-            return summary
+        dropped_count = len(total_matching - _matching_path_keys(trimmed))
+        if dropped_count > 0:
+            candidate = (
+                f"{summary}\n- Note: {dropped_count} retrieved CALLS path(s) were "
+                "omitted to fit the context limit; evidence is truncated."
+            )
+        else:
+            candidate = summary
+        if len(candidate) <= max_summary_chars:
+            return candidate
         trimmed.pop()
-    return ""
+    minimal_notice = (
+        "\n\n[CALLS graph summary truncated: retrieved CALLS path(s) "
+        "did not fit within the context limit.]"
+    )
+    if len(minimal_notice) <= max_summary_chars:
+        return minimal_notice
+    short_notice = "\n\n[Truncated]"
+    return short_notice if len(short_notice) <= max_summary_chars else ""
 
 
-def _format_call_chain_summary(
-    question: str,
+def _collect_matching_calls_paths(
     graph_evidence: list[GraphEvidence],
-) -> str:
-    """Summarize direct vs multi-hop CALLS paths for call-chain and caller queries."""
-    is_caller_query = bool(_CALLERS_QUERY_RE.search(question))
-    expected_direction = "incoming" if is_caller_query else "outgoing"
+    expected_direction: str,
+) -> list[RetrievalGraphPath]:
+    """Return deduplicated CALLS-only paths matching the expected traversal direction."""
     seen_paths: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = set()
     matching_paths: list[RetrievalGraphPath] = []
     for ev in graph_evidence:
@@ -234,6 +281,82 @@ def _format_call_chain_summary(
             continue
         seen_paths.add(path_key)
         matching_paths.append(ev.path)
+    return matching_paths
+
+
+def format_execution_flow_report(
+    question: str,
+    graph_evidence: list[GraphEvidence],
+    *,
+    truncated: bool = False,
+) -> str:
+    """Format exact outgoing CALLS counts and hop-grouped paths deterministically."""
+    if not is_call_chain_query(question) or _CALLERS_QUERY_RE.search(question):
+        return ""
+    matching_paths = _collect_matching_calls_paths(graph_evidence, "outgoing")
+    if not matching_paths:
+        return ""
+
+    hop1_count = sum(1 for path in matching_paths if path.depth == 1)
+    hop2_count = sum(1 for path in matching_paths if path.depth == 2)
+    hop3_plus_count = sum(1 for path in matching_paths if path.depth >= 3)
+    total_count = len(matching_paths)
+
+    def _group_paths(predicate) -> list[str]:
+        return list(
+            dict.fromkeys(
+                " -> ".join(path.entity_ids)
+                for path in matching_paths
+                if predicate(path.depth)
+            )
+        )
+
+    hop1_paths = _group_paths(lambda depth: depth == 1)
+    hop2_paths = _group_paths(lambda depth: depth == 2)
+    hop3_plus_paths = _group_paths(lambda depth: depth >= 3)
+
+    lines = [
+        "**EXACT PATH COUNTS**",
+        f"- Hop 1: {hop1_count}",
+        f"- Hop 2: {hop2_count}",
+        f"- Hop 3+: {hop3_plus_count}",
+        f"- Total: {total_count}",
+        "",
+        "**HOP 1 — DIRECT CALLS**",
+    ]
+    if hop1_paths:
+        lines.extend(f"- {path}" for path in hop1_paths)
+    else:
+        lines.append("None found in retrieved evidence")
+
+    lines.extend(["", "**HOP 2 — SECOND-LEVEL CALLS**"])
+    if hop2_paths:
+        lines.extend(f"- {path}" for path in hop2_paths)
+    else:
+        lines.append("None found in retrieved evidence")
+
+    lines.extend(["", "**HOP 3+ — DEEPER CALLS**"])
+    if hop3_plus_paths:
+        lines.extend(f"- {path}" for path in hop3_plus_paths)
+    else:
+        lines.append("None found in retrieved evidence")
+
+    if truncated:
+        lines.extend([
+            "",
+            "Note: Evidence was truncated to fit context limits; the counts and path listing above are partial.",
+        ])
+    return "\n".join(lines)
+
+
+def _format_call_chain_summary(
+    question: str,
+    graph_evidence: list[GraphEvidence],
+) -> str:
+    """Summarize direct vs multi-hop CALLS paths for call-chain and caller queries."""
+    is_caller_query = bool(_CALLERS_QUERY_RE.search(question))
+    expected_direction = "incoming" if is_caller_query else "outgoing"
+    matching_paths = _collect_matching_calls_paths(graph_evidence, expected_direction)
 
     if not matching_paths:
         return ""
@@ -292,14 +415,53 @@ def _format_call_chain_summary(
             lines.extend(f"  * {path}" for path in multihop_paths)
         return "\n".join(lines)
 
+    hop1_count = sum(1 for path in matching_paths if path.depth == 1)
+    hop2_count = sum(1 for path in matching_paths if path.depth == 2)
+    hop3_plus_count = sum(1 for path in matching_paths if path.depth >= 3)
+    total_count = len(matching_paths)
+    hop1_paths = list(
+        dict.fromkeys(
+            " -> ".join(path.entity_ids)
+            for path in matching_paths
+            if path.depth == 1
+        )
+    )
+    hop2_paths = list(
+        dict.fromkeys(
+            " -> ".join(path.entity_ids)
+            for path in matching_paths
+            if path.depth == 2
+        )
+    )
+    hop3_plus_paths = list(
+        dict.fromkeys(
+            " -> ".join(path.entity_ids)
+            for path in matching_paths
+            if path.depth >= 3
+        )
+    )
     indirect_text = ", ".join(indirect) if indirect else "None found in retrieved evidence"
     lines = [
-        "\n\nExecution-flow summary from retrieved CALLS graph evidence (report hop-1 and hop-2+ paths in order):",
+        "\n\nExecution-flow summary from retrieved CALLS graph evidence:",
+        f"- Exact retrieved CALLS path counts: hop 1={hop1_count}; hop 2={hop2_count}; hop 3+={hop3_plus_count}; total={total_count}",
         f"- Direct calls (hop 1): {', '.join(direct)}",
         f"- Second-level / transitive calls (hop >= 2): {indirect_text}",
-        "- Outgoing CALLS paths in traversal order:",
+        "- Hop 1 CALLS paths:",
     ]
-    lines.extend(f"  * {path}" for path in ordered_paths)
+    if hop1_paths:
+        lines.extend(f"  * {path}" for path in hop1_paths)
+    else:
+        lines.append("  * None found in retrieved evidence")
+    lines.append("- Hop 2 CALLS paths:")
+    if hop2_paths:
+        lines.extend(f"  * {path}" for path in hop2_paths)
+    else:
+        lines.append("  * None found in retrieved evidence")
+    lines.append("- Hop 3+ CALLS paths:")
+    if hop3_plus_paths:
+        lines.extend(f"  * {path}" for path in hop3_plus_paths)
+    else:
+        lines.append("  * None found in retrieved evidence")
     return "\n".join(lines)
 
 

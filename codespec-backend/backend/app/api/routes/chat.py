@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
@@ -16,7 +17,11 @@ from app.core.llm.ollama import (
     OllamaTimeout,
     OllamaUnavailable,
 )
-from app.core.retrieval.context import build_rag_context_with_evidence
+from app.core.llm.prompts import EXECUTION_FLOW_EXPLANATION_SYSTEM_PROMPT
+from app.core.retrieval.context import (
+    build_rag_context_with_evidence,
+    format_execution_flow_report,
+)
 from app.core.retrieval.service import HybridRetrievalService, RetrievalUnavailable
 from app.models.chat import (
     ChatAskRequest,
@@ -27,6 +32,49 @@ from app.models.chat import (
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/chat", tags=["chat"])
+
+_DUPLICATE_REPORT_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?\*{0,2}\s*(?:"
+    r"EXACT\s+PATH\s+COUNTS|"
+    r"HOP\s+1\b|"
+    r"HOP\s+2\b|"
+    r"HOP\s+3\+\b"
+    r")",
+    re.IGNORECASE,
+)
+_EXPLANATION_HEADING_RE = re.compile(
+    r"^\s*(?:#{1,6}\s*)?\*{0,2}\s*EXECUTION\s+FLOW(?:\s+EXPLANATION)?\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_duplicate_execution_flow_sections(text: str) -> str:
+    """Remove duplicate deterministic count/hop sections if the LLM echoes them."""
+    lines = text.splitlines()
+    kept: list[str] = []
+    skipping = False
+    for line in lines:
+        if _DUPLICATE_REPORT_HEADING_RE.match(line):
+            skipping = True
+            continue
+        if skipping:
+            if _EXPLANATION_HEADING_RE.match(line):
+                skipping = False
+                continue
+            stripped = line.strip()
+            if (
+                not stripped
+                or stripped.startswith(("-", "*"))
+                or "->" in stripped
+                or stripped == "None found in retrieved evidence"
+                or stripped.startswith("Exact retrieved CALLS path counts")
+            ):
+                continue
+            skipping = False
+        if "Exact retrieved CALLS path counts" in line:
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip()
 
 
 @router.post(
@@ -61,6 +109,14 @@ async def ask(
         body.question,
         settings.AI_MAX_CONTEXT_CHARS,
     )
+    execution_flow_report = format_execution_flow_report(
+        body.question,
+        retrieval.graph_evidence,
+        truncated=(
+            "omitted to fit the context limit" in built_context.text
+            or "CALLS graph summary truncated" in built_context.text
+        ),
+    )
     generation = None
     if not built_context.items and not built_context.graph_evidence:
         answer = (
@@ -68,12 +124,35 @@ async def ask(
             "was available within the context limit for this repository and question."
         )
     else:
+        llm_system_prompt = (
+            EXECUTION_FLOW_EXPLANATION_SYSTEM_PROMPT
+            if execution_flow_report
+            else settings.OLLAMA_SYSTEM_PROMPT
+        )
+        llm_prompt = built_context.text
+        if execution_flow_report:
+            llm_prompt = (
+                f"{built_context.text}\n\n"
+                "Instruction: The exact CALLS path counts and full hop-grouped path listing "
+                "are already rendered deterministically by the backend. Do NOT repeat the "
+                "path list, hop headings, or counts. Provide only a concise narrative "
+                "execution-flow explanation grounded in the retrieved source snippets."
+            )
         try:
             generation = await ollama.generate_result(
-                settings.OLLAMA_SYSTEM_PROMPT,
-                built_context.text,
+                llm_system_prompt,
+                llm_prompt,
             )
-            answer = generation.answer
+            if execution_flow_report:
+                explanation = _strip_duplicate_execution_flow_sections(generation.answer)
+                answer = (
+                    f"{execution_flow_report}\n\n"
+                    f"**EXECUTION FLOW EXPLANATION**\n{explanation}"
+                    if explanation
+                    else execution_flow_report
+                )
+            else:
+                answer = generation.answer
         except OllamaModelUnavailable as exc:
             logger.exception("Configured Ollama model is unavailable")
             raise HTTPException(

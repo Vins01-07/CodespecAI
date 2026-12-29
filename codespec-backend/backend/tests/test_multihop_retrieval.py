@@ -144,10 +144,22 @@ def test_bridge_path_survives_depth1_fanout_and_retrieves_intermediate_file():
 
     # Semantic noise seed excluded from expansion
     assert set(graph.last_expand_seeds) == {entry_id, leaf_id}
-    # Traversal limit strictly respected: max(top_k * 2, 10) == 12
-    assert len(res.graph_evidence) == 12
-    # Bridge path must be ranked first and include intermediate node
-    assert res.graph_evidence[0].path.entity_ids == [entry_id, mid_id, leaf_id]
+    # Call-chain mode uses the higher CALL_CHAIN_MAX_GRAPH_EVIDENCE (50) bound, retaining all 14 seed-rooted edges
+    assert len(res.graph_evidence) == 14
+    # Without truncation, original traversal order is preserved and bridge path is retained
+    assert [ev.path.entity_ids for ev in res.graph_evidence][-1] == [entry_id, mid_id, leaf_id]
+    # When truncation IS required, bridge path must be prioritized first
+    truncated_service = HybridRetrievalService(
+        _Embedding(), _VectorStore(hits), graph, call_chain_max_graph_evidence=12
+    )
+    truncated_res = truncated_service.search(
+        repo_url,
+        "How does entry_handler reach leaf_engine? Include the intermediate function and file paths.",
+        top_k=6,
+        graph_depth=2,
+    )
+    assert len(truncated_res.graph_evidence) == 12
+    assert truncated_res.graph_evidence[0].path.entity_ids == [entry_id, mid_id, leaf_id]
     # Unrelated branch excluded
     assert all(
         ev.path.entity_ids[0] != noise_seed_id for ev in res.graph_evidence
@@ -325,13 +337,29 @@ def test_truthlens_compare_two_articles_to_analyze_bias_end_to_end():
     assert res.truncated is True
     item_names = {item.entity_name for item in res.items}
     assert {"compare_two_articles", "compare_articles", "analyze_bias"}.issubset(item_names)
-    # Traversal stays bounded to max(top_k * 2, 10) == 12
-    assert len(res.graph_evidence) == 12
-    # Complete 2-hop outgoing CALLS bridge path is prioritized first
-    assert res.graph_evidence[0].path.entity_ids == [start_id, mid_id, target_id]
-    assert res.graph_evidence[0].path.relationships == ["CALLS", "CALLS"]
-    assert res.graph_evidence[0].path.directions == ["outgoing", "outgoing"]
-    assert res.graph_evidence[0].path.depth == 2
+    # Call-chain mode uses the higher CALL_CHAIN_MAX_GRAPH_EVIDENCE (50) bound, retaining all 15 seed-rooted paths
+    assert len(res.graph_evidence) == 15
+    # Without truncation, original traversal order is preserved and the 2-hop bridge path is retained
+    bridge_ev = next(
+        ev for ev in res.graph_evidence if ev.path.entity_ids == [start_id, mid_id, target_id]
+    )
+    assert bridge_ev.path.relationships == ["CALLS", "CALLS"]
+    assert bridge_ev.path.directions == ["outgoing", "outgoing"]
+    assert bridge_ev.path.depth == 2
+    assert res.graph_evidence[0].path.entity_ids == [start_id, mid_id]
+    # When truncation IS required, the 2-hop outgoing CALLS bridge path is prioritized first
+    truncated_service = HybridRetrievalService(
+        _Embedding(), _VectorStore(hits), graph, call_chain_max_graph_evidence=12
+    )
+    truncated_res = truncated_service.search(
+        repo_url,
+        query,
+        top_k=6,
+        graph_depth=2,
+        max_context_chars=20000,
+    )
+    assert len(truncated_res.graph_evidence) == 12
+    assert truncated_res.graph_evidence[0].path.entity_ids == [start_id, mid_id, target_id]
 
     built = build_rag_context_with_evidence(res, query, max_chars=20000)
     assert f"{start_id} -> {mid_id} -> {target_id}" in built.text

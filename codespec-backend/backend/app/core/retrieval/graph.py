@@ -80,10 +80,23 @@ class Neo4jGraphRetriever:
         )
 
     def expand(
-        self, repo_url: str, seed_entity_ids: list[str], depth: int = 1, limit: int = 100
+        self,
+        repo_url: str,
+        seed_entity_ids: list[str],
+        depth: int = 1,
+        limit: int = 100,
+        relationship_types: tuple[str, ...] | list[str] | None = None,
     ) -> list[GraphEvidence]:
         depth_limit = min(max(depth, 0), 4)
         result_limit = min(max(limit, 1), 500)
+        if relationship_types is None:
+            active_relationship_types = list(_RELATIONSHIP_TYPES)
+        else:
+            active_relationship_types = list(
+                dict.fromkeys(
+                    rel for rel in relationship_types if rel in _RELATIONSHIP_TYPES
+                )
+            )
         frontier = list(dict.fromkeys(entity_id for entity_id in seed_entity_ids if entity_id))
         seed_set = set(frontier)
         visited = set(frontier)
@@ -92,7 +105,7 @@ class Neo4jGraphRetriever:
         }
         emitted_paths: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = set()
         evidence: list[GraphEvidence] = []
-        if not frontier or depth_limit == 0:
+        if not frontier or depth_limit == 0 or not active_relationship_types:
             return evidence
 
         query = """
@@ -130,7 +143,7 @@ class Neo4jGraphRetriever:
                             query,
                             repo_url=repo_url,
                             source_ids=frontier,
-                            relationship_types=list(_RELATIONSHIP_TYPES),
+                            relationship_types=active_relationship_types,
                             limit=max(result_limit - len(evidence), 1),
                         )
                     )

@@ -1511,7 +1511,7 @@ def test_modified_caller_query_excludes_semantic_seeds_and_outgoing_paths(tmp_pa
     ]
 
     outgoing_res = service.search(repo_url, "Trace analyze_bias execution flow", top_k=6, graph_depth=2)
-    assert len(outgoing_res.graph_evidence) == 12
+    assert len(outgoing_res.graph_evidence) == 13
     assert all(
         ev.path.directions == ["outgoing"] for ev in outgoing_res.graph_evidence
     )
