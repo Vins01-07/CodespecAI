@@ -31,11 +31,12 @@ services:
       - neo4j_data:/data
       - neo4j_logs:/logs
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:7474"]
+      test: ["CMD-SHELL", "cypher-shell -u \"$${NEO4J_AUTH%%/*}\" -p \"$${NEO4J_AUTH#*/}\" \"RETURN 1\" >/dev/null 2>&1 || exit 1"]
       interval: 10s
-      timeout: 5s
+      timeout: 10s
       retries: 10
       start_period: 30s
+    restart: unless-stopped
 
   # ─── Redis ───────────────────────────────────────────────────────────────
   redis:
@@ -50,6 +51,7 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
+    restart: unless-stopped
 
   # ─── Qdrant semantic vector store ────────────────────────────────────────
   qdrant:
@@ -58,10 +60,12 @@ services:
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "test -e /proc/1/exe"]
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333 && printf \"GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3 && grep -Eq \"^HTTP/1\\.[01] 200\" <&3'"]
       interval: 10s
       timeout: 5s
       retries: 10
+      start_period: 15s
+    restart: unless-stopped
 
   # ─── Hugging Face Text Embeddings Inference (TEI) ────────────────────────
   tei:
@@ -136,6 +140,8 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
+      tei:
+        condition: service_healthy
     restart: unless-stopped
 
   # ─── Celery Worker ───────────────────────────────────────────────────────
@@ -204,6 +210,8 @@ services:
       redis:
         condition: service_healthy
       qdrant:
+        condition: service_healthy
+      tei:
         condition: service_healthy
     restart: unless-stopped
 

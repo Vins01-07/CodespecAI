@@ -39,6 +39,46 @@ class PythonParser(BaseParser):
         self._collect_functions(root, source, file_path, results, is_method=False, class_name=None)
         return results
 
+    @staticmethod
+    def _is_class_name_ref(name: str) -> bool:
+        """Return True when the trailing identifier segment looks like a PEP 8 class name."""
+        last_part = name.strip().split(".")[-1]
+        return bool(last_part) and last_part[0].isupper() and not last_part.isupper()
+
+    def _extract_module_bindings(self, root: Node, source: bytes) -> dict[str, str]:
+        """Extract direct top-level `name = ClassName(...)` and `name: ClassName = ...` bindings."""
+        bindings: dict[str, str] = {}
+        for child in root.children:
+            if child.type != "expression_statement":
+                continue
+            for stmt in child.children:
+                if stmt.type != "assignment":
+                    continue
+                left = stmt.child_by_field_name("left")
+                if left is None or left.type != "identifier":
+                    continue
+                var_name = self._node_text(left, source).strip()
+                if not var_name:
+                    continue
+
+                # 1. Prefer explicit type annotation (`_builder: GraphBuilder = ...`)
+                type_node = stmt.child_by_field_name("type")
+                if type_node is not None:
+                    type_text = self._node_text(type_node, source).strip()
+                    if self._is_class_name_ref(type_text):
+                        bindings[var_name] = type_text
+                        continue
+
+                # 2. Direct constructor call (`_builder = GraphBuilder(...)` or `mod.GraphBuilder(...)`)
+                right = stmt.child_by_field_name("right")
+                if right is not None and right.type == "call":
+                    fn_node = right.child_by_field_name("function")
+                    if fn_node is not None and fn_node.type in ("identifier", "attribute"):
+                        fn_text = self._node_text(fn_node, source).strip()
+                        if self._is_class_name_ref(fn_text):
+                            bindings[var_name] = fn_text
+        return bindings
+
     def _collect_functions(
         self,
         node: Node,

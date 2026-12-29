@@ -59,6 +59,10 @@ _ollama_provider = OllamaChatProvider(
     num_ctx=settings.OLLAMA_NUM_CTX,
     num_predict=settings.OLLAMA_NUM_PREDICT,
     max_concurrency=settings.OLLAMA_MAX_CONCURRENCY,
+    keep_alive=settings.OLLAMA_KEEP_ALIVE,
+    connect_timeout=settings.OLLAMA_CONNECT_TIMEOUT,
+    health_retries=settings.OLLAMA_HEALTH_RETRIES,
+    health_retry_delay=settings.OLLAMA_HEALTH_RETRY_DELAY_SECONDS,
 )
 
 _hybrid_retrieval_service = HybridRetrievalService(

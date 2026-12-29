@@ -18,11 +18,14 @@ _README_INSTRUCTION_PATTERNS = (
 _CALL_CHAIN_PATTERNS = (
     re.compile(r"->"),
     re.compile(
-        r"\b(?:call\s*chain|call\s*graph|call\s*flow|execution\s*(?:path|flow|trace)|"
+        r"\b(?:call[\s_-]*chain|call[\s_-]*graph|call[\s_-]*flow|"
+        r"execution[\s_-]*(?:path|flow|trace)|"
+        r"(?:indexing|ingestion|pipeline)[\s_-]+flow|"
         r"trace\b|walk\s+through|step\s+by\s+step|what\s+does\b[\s\S]{0,40}\bcall\b|"
         r"how\s+does\b[\s\S]{0,60}\b(?:call|reach)\b|"
         r"intermediate\s+(?:function|method|class|step|file|node)s?\b|"
-        r"calls?\b[\s\S]{0,30}\b(?:chain|flow|sequence)\b)",
+        r"calls?\b[\s\S]{0,30}\b(?:chain|flow|sequence)\b|"
+        r"end[\s_-]*to[\s_-]*end\b)",
         re.I,
     ),
 )
@@ -44,6 +47,297 @@ _CALLERS_QUERY_RE = re.compile(
     r")\b",
     re.I,
 )
+
+
+_NON_PRODUCTION_REQUEST_RE = re.compile(
+    r"\b(?:in|from|about|include|including|with|show|explain)\s+(?:the\s+)?"
+    r"(?:tests?|pytest|unittest|fixtures?|examples?|demos?|samples?|readme|docs?|documentation|markdown)\b",
+    re.I,
+)
+
+_NON_PRODUCTION_DIR_SEGMENTS = frozenset(
+    {
+        "test",
+        "tests",
+        "__tests__",
+        "spec",
+        "specs",
+        "fixture",
+        "fixtures",
+        "__fixtures__",
+        "testdata",
+        "example",
+        "examples",
+        "demo",
+        "demos",
+        "sample",
+        "samples",
+        "doc",
+        "docs",
+        "documentation",
+    }
+)
+
+_NON_PRODUCTION_EXTENSIONS = (".md", ".rst", ".adoc", ".txt")
+
+
+def is_non_production_path(path: str | None) -> bool:
+    """Recognize tests, fixtures, examples, and documentation files."""
+    if not path:
+        return False
+    normalized = str(path).replace("\\", "/").split("::", 1)[0].strip().lstrip("./")
+    if not normalized:
+        return False
+    if is_readme_path(normalized):
+        return True
+    parts = [part.casefold() for part in normalized.split("/") if part]
+    if not parts:
+        return False
+    if any(segment in _NON_PRODUCTION_DIR_SEGMENTS for segment in parts[:-1]):
+        return True
+    basename = parts[-1]
+    if basename.endswith(_NON_PRODUCTION_EXTENSIONS):
+        return True
+    if basename == "conftest.py" or basename.startswith("test_"):
+        return True
+    if re.search(r"(?:_test|\.test|\.spec)\.[a-z0-9]+$", basename):
+        return True
+    if re.search(
+        r"(?:[-_.]test|[-_.]report|test[-_.]report)\.(?:json|xml|html|csv|log)$",
+        basename,
+    ):
+        return True
+    return False
+
+
+_GRAPH_CONSTRUCTION_QUERY_RE = re.compile(
+    r"\b(?:graph[\s_-]*build(?:er|ing)?|graph[\s_-]*construct(?:ion)?|"
+    r"graphbuilder|ingest_full_repo|_link_calls|neo4j)\b",
+    re.I,
+)
+
+
+def is_graph_construction_query(query: str) -> bool:
+    """Return whether the query specifically asks about graph construction / GraphBuilder."""
+    return bool(_GRAPH_CONSTRUCTION_QUERY_RE.search(query))
+
+
+_INDEXING_INGESTION_QUERY_RE = re.compile(
+    r"\b(?:index(?:ing|er|ed)?|ingest(?:ion|ing|ed)?)\b",
+    re.I,
+)
+_OTHER_FEATURE_QUERY_RE = re.compile(
+    r"\b(?:chat|ask|impact|blast\s+radius|diagram|mermaid)\b",
+    re.I,
+)
+_INDEXING_INGESTION_PATH_SEGMENTS = (
+    "/workers/",
+    "/core/indexing/",
+    "/core/ingestion/",
+    "/core/parser/",
+    "/core/chunking/",
+    "/core/embeddings/",
+    "/core/vectors/",
+)
+
+
+def is_indexing_ingestion_query(query: str) -> bool:
+    """Return whether a query asks about repository indexing/ingestion flow rather than chat/impact/diagrams."""
+    if not is_call_chain_query(query) or _CALLERS_QUERY_RE.search(query):
+        return False
+    if _OTHER_FEATURE_QUERY_RE.search(query):
+        return False
+    return bool(_INDEXING_INGESTION_QUERY_RE.search(query))
+
+
+_UNRELATED_INDEXING_PATH_SEGMENTS = (
+    "/api/routes/chat.py",
+    "/core/impact/",
+    "/core/retrieval/",
+)
+
+
+_SEMANTIC_INDEXING_QUERY_RE = re.compile(
+    r"\b(?:semantic[\s_-]*index(?:ing|er|ed)?|semanticindexer|"
+    r"index_repository(?:_task)?|/repos/index|"
+    r"embed(?:ding|dings|_texts)?|qdrant|vector[\s_-]*store|"
+    r"upsert(?:_chunks)?|chunk(?:ing|er)?)\b",
+    re.I,
+)
+_GIT_INGESTION_QUERY_RE = re.compile(
+    r"\b(?:ingest[\s_-]*git(?:_repo)?|git[\s_-]*ingest(?:ion|ing)?|/ingest/git|"
+    r"git\s*(?:/|and|or|,)\s*zip[\s_-]*ingest(?:ion|ing)?)\b",
+    re.I,
+)
+_ZIP_INGESTION_QUERY_RE = re.compile(
+    r"\b(?:ingest[\s_-]*zip(?:_repo)?|zip[\s_-]*ingest(?:ion|ing)?|/ingest/zip|"
+    r"git\s*(?:/|and|or|,)\s*zip[\s_-]*ingest(?:ion|ing)?)\b",
+    re.I,
+)
+
+
+_EXCLUSION_CLAUSE_RE = re.compile(
+    r"\b(?:exclud(?:e|es|ing|ed)|without|omit(?:ting|s|ted)?|ignore|ignoring|skip(?:ping)?|"
+    r"do\s+not\s+(?:include|show|use|mix|combine)|don['’]?t\s+(?:include|show|use|mix|combine)|"
+    r"not\s+including|rather\s+than|instead\s+of|separate\s+from|apart\s+from)\b"
+    r"[^.;:?!]*",
+    re.I,
+)
+
+
+def _strip_exclusion_clauses(query: str) -> str:
+    """Remove negated/excluded clauses before detecting which pipeline(s) a query requests."""
+    return _EXCLUSION_CLAUSE_RE.sub(" ", query)
+
+
+def detect_execution_flow_scope(query: str) -> str | None:
+    """Classify a forward call-chain query into an explicit execution pipeline scope."""
+    if not is_call_chain_query(query) or _CALLERS_QUERY_RE.search(query):
+        return None
+    if _OTHER_FEATURE_QUERY_RE.search(query):
+        return None
+    positive_query = _strip_exclusion_clauses(query)
+    mentions_graph = is_graph_construction_query(positive_query)
+    mentions_semantic = bool(_SEMANTIC_INDEXING_QUERY_RE.search(positive_query))
+    mentions_git = bool(_GIT_INGESTION_QUERY_RE.search(positive_query))
+    mentions_zip = bool(_ZIP_INGESTION_QUERY_RE.search(positive_query))
+
+    if mentions_git and not mentions_semantic and not mentions_zip and not mentions_graph:
+        return "git_ingestion"
+    if mentions_zip and not mentions_semantic and not mentions_git and not mentions_graph:
+        return "zip_ingestion"
+    if mentions_semantic and not mentions_git and not mentions_zip and not mentions_graph:
+        return "semantic_indexing"
+    if mentions_graph and not mentions_semantic and not mentions_git and not mentions_zip:
+        return "graph_construction"
+    if is_indexing_ingestion_query(positive_query):
+        return "indexing_ingestion"
+    return None
+
+
+def _is_graph_builder_module(path: str | None) -> bool:
+    if not path:
+        return False
+    norm_file = "/" + str(path).replace("\\", "/").split("::", 1)[0].strip().lstrip("./").casefold()
+    return norm_file.endswith("/graph/builder.py") or norm_file == "/graph/builder.py"
+
+
+def _is_git_or_zip_ingestion_entity(path: str | None) -> bool:
+    if not path:
+        return False
+    raw = str(path).replace("\\", "/").strip()
+    file_part, sep, symbol_part = raw.partition("::")
+    norm_file = "/" + file_part.strip().lstrip("./").casefold()
+    symbol_tail = symbol_part.rsplit("::", 1)[-1].strip().casefold() if sep else ""
+    if norm_file.endswith("/api/routes/repos.py") and symbol_tail in {"ingest_git", "ingest_zip"}:
+        return True
+    if norm_file.endswith("/workers/tasks.py") and symbol_tail in {
+        "ingest_git_repo",
+        "ingest_zip_repo",
+        "_run_pipeline",
+    }:
+        return True
+    if "/core/ingestion/git_fetcher.py" in norm_file or "/core/ingestion/zip_handler.py" in norm_file:
+        return True
+    return False
+
+
+def _is_semantic_indexing_only_entity(path: str | None) -> bool:
+    if not path:
+        return False
+    raw = str(path).replace("\\", "/").strip()
+    file_part, sep, symbol_part = raw.partition("::")
+    norm_file = "/" + file_part.strip().lstrip("./").casefold()
+    symbol_tail = symbol_part.rsplit("::", 1)[-1].strip().casefold() if sep else ""
+    if norm_file.endswith("/api/routes/repos.py") and symbol_tail == "index_repository":
+        return True
+    if norm_file.endswith("/workers/tasks.py") and symbol_tail in {
+        "index_repository_task",
+        "_build_embedding_provider",
+    }:
+        return True
+    if any(
+        seg in norm_file
+        for seg in ("/core/indexing/", "/core/vectors/indexer.py", "/core/embeddings/")
+    ):
+        return True
+    return False
+
+
+def is_excluded_for_execution_scope(path: str | None, scope: str | None) -> bool:
+    """Return True when an entity path belongs to a different pipeline than the requested scope."""
+    if not path or not scope:
+        return False
+    if scope in {"semantic_indexing", "git_ingestion", "zip_ingestion", "indexing_ingestion", "graph_construction"}:
+        if is_unrelated_to_indexing_flow(path):
+            return True
+    if scope == "semantic_indexing":
+        # Exclude GraphBuilder relationship-construction subtrees and Git/ZIP ingestion routes.
+        # Filtering is strictly by module/pipeline scope (never by method-name substrings like 'import').
+        if _is_graph_builder_module(path):
+            return True
+        if _is_git_or_zip_ingestion_entity(path):
+            return True
+    elif scope == "git_ingestion":
+        raw = str(path).replace("\\", "/").strip()
+        file_part, sep, symbol_part = raw.partition("::")
+        norm_file = "/" + file_part.strip().lstrip("./").casefold()
+        symbol_tail = symbol_part.rsplit("::", 1)[-1].strip().casefold() if sep else ""
+        if norm_file.endswith("/api/routes/repos.py") and symbol_tail == "ingest_zip":
+            return True
+        if norm_file.endswith("/workers/tasks.py") and symbol_tail == "ingest_zip_repo":
+            return True
+        if "/core/ingestion/zip_handler.py" in norm_file:
+            return True
+    elif scope == "zip_ingestion":
+        raw = str(path).replace("\\", "/").strip()
+        file_part, sep, symbol_part = raw.partition("::")
+        norm_file = "/" + file_part.strip().lstrip("./").casefold()
+        symbol_tail = symbol_part.rsplit("::", 1)[-1].strip().casefold() if sep else ""
+        if norm_file.endswith("/api/routes/repos.py") and symbol_tail == "ingest_git":
+            return True
+        if norm_file.endswith("/workers/tasks.py") and symbol_tail == "ingest_git_repo":
+            return True
+        if "/core/ingestion/git_fetcher.py" in norm_file:
+            return True
+    return False
+
+
+def is_unrelated_to_indexing_flow(path: str | None) -> bool:
+    """Return True for chat, impact, retrieval-internal, or GraphBuilder::list_repositories paths."""
+    if not path:
+        return False
+    raw = str(path).replace("\\", "/").strip()
+    file_part, sep, symbol_part = raw.partition("::")
+    norm_file = "/" + file_part.strip().lstrip("./").casefold()
+    if any(segment in norm_file for segment in _UNRELATED_INDEXING_PATH_SEGMENTS):
+        return True
+    symbol_tail = symbol_part.rsplit("::", 1)[-1].strip().casefold() if sep else ""
+    if (
+        (norm_file.endswith("/graph/builder.py") or norm_file == "/graph/builder.py")
+        and symbol_tail == "list_repositories"
+    ):
+        return True
+    return False
+
+
+def is_indexing_ingestion_path(path: str | None) -> bool:
+    """Return whether a file path or entity ID belongs to repository indexing/ingestion modules."""
+    if not path:
+        return False
+    normalized = "/" + str(path).replace("\\", "/").split("::", 1)[0].strip().lstrip("./").casefold()
+    if normalized.endswith("/api/routes/repos.py"):
+        return True
+    return any(segment in normalized for segment in _INDEXING_INGESTION_PATH_SEGMENTS)
+
+
+def should_filter_non_production(query: str) -> bool:
+    """Exclude tests, fixtures, examples, and docs for forward execution-flow queries unless requested."""
+    if not is_call_chain_query(query) or _CALLERS_QUERY_RE.search(query):
+        return False
+    if _NON_PRODUCTION_REQUEST_RE.search(query):
+        return False
+    return True
 
 
 def is_call_chain_query(query: str) -> bool:
@@ -92,6 +386,33 @@ def filter_graph_evidence(
             and not any(is_readme_path(entity_id) for entity_id in item.path.entity_ids)
         ]
 
+    if should_filter_non_production(query):
+        items = [
+            item
+            for item in items
+            if not is_non_production_path(_readme_evidence_path(item))
+            and not any(is_non_production_path(entity_id) for entity_id in item.path.entity_ids)
+        ]
+
+    execution_scope = detect_execution_flow_scope(query)
+    if execution_scope is not None:
+        items = [
+            item
+            for item in items
+            if not is_excluded_for_execution_scope(_readme_evidence_path(item), execution_scope)
+            and not any(
+                is_excluded_for_execution_scope(entity_id, execution_scope)
+                for entity_id in item.path.entity_ids
+            )
+        ]
+    elif is_indexing_ingestion_query(query):
+        items = [
+            item
+            for item in items
+            if not is_unrelated_to_indexing_flow(_readme_evidence_path(item))
+            and not any(is_unrelated_to_indexing_flow(entity_id) for entity_id in item.path.entity_ids)
+        ]
+
     # Deduplicate identical graph paths while preserving priority order.
     deduped: list[GraphEvidence] = []
     seen_paths: set[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]] = set()
@@ -108,26 +429,22 @@ def filter_graph_evidence(
     items = deduped
 
     if is_call_chain_query(query):
-        calls_only = [item for item in items if _is_calls_path(item)]
-        if calls_only:
-            items = calls_only
-            if _CALLERS_QUERY_RE.search(query):
-                incoming_only = [
-                    item
-                    for item in items
-                    if item.path.directions
-                    and all(direction == "incoming" for direction in item.path.directions)
-                ]
-                items = incoming_only
-            else:
-                outgoing_only = [
-                    item
-                    for item in items
-                    if item.path.directions
-                    and all(direction == "outgoing" for direction in item.path.directions)
-                ]
-                if outgoing_only:
-                    items = outgoing_only
+        # Strictly exclude unrelated relationship types from execution-flow paths.
+        items = [item for item in items if _is_calls_path(item)]
+        if _CALLERS_QUERY_RE.search(query):
+            items = [
+                item
+                for item in items
+                if item.path.directions
+                and all(direction == "incoming" for direction in item.path.directions)
+            ]
+        else:
+            items = [
+                item
+                for item in items
+                if item.path.directions
+                and all(direction == "outgoing" for direction in item.path.directions)
+            ]
     else:
         has_calls = any(_is_calls_path(item) for item in items)
         if has_calls:
@@ -142,23 +459,71 @@ def filter_readme_evidence(
     response: HybridRetrievalResponse,
     query: str,
 ) -> HybridRetrievalResponse:
-    """Filter README chunks and graph evidence only when explicitly requested."""
-    if not readme_exclusion_requested(query):
+    """Filter README chunks (when requested), non-production files, and out-of-scope pipeline paths."""
+    exclude_readme = readme_exclusion_requested(query)
+    exclude_non_prod = should_filter_non_production(query)
+    execution_scope = detect_execution_flow_scope(query)
+    exclude_unrelated_indexing = is_indexing_ingestion_query(query)
+    if (
+        not exclude_readme
+        and not exclude_non_prod
+        and execution_scope is None
+        and not exclude_unrelated_indexing
+    ):
         return response
+
+    def _scope_excluded(path: str | None) -> bool:
+        if execution_scope is not None:
+            return is_excluded_for_execution_scope(path, execution_scope)
+        if exclude_unrelated_indexing:
+            return is_unrelated_to_indexing_flow(path)
+        return False
+
+    if exclude_readme:
+        graph_evidence = filter_graph_evidence(response.graph_evidence, query)
+    else:
+        graph_evidence = [
+            item
+            for item in response.graph_evidence
+            if (
+                not exclude_non_prod
+                or (
+                    not is_non_production_path(_readme_evidence_path(item))
+                    and not any(is_non_production_path(entity_id) for entity_id in item.path.entity_ids)
+                )
+            )
+            and not _scope_excluded(_readme_evidence_path(item))
+            and not any(_scope_excluded(entity_id) for entity_id in item.path.entity_ids)
+        ]
     return response.model_copy(
         update={
-            "items": [item for item in response.items if not is_readme_path(item.file_path)],
-            "graph_evidence": filter_graph_evidence(response.graph_evidence, query),
+            "items": [
+                item
+                for item in response.items
+                if (not exclude_readme or not is_readme_path(item.file_path))
+                and (not exclude_non_prod or not is_non_production_path(item.file_path))
+                and not _scope_excluded(item.entity_id or item.file_path)
+            ],
+            "graph_evidence": graph_evidence,
         }
     )
 
 
 def filter_readme_hits(hits: Iterable[Any], query: str) -> list[Any]:
     """Filter vector hits using their file_path payload while preserving order."""
-    if not readme_exclusion_requested(query):
+    exclude_readme = readme_exclusion_requested(query)
+    exclude_non_prod = should_filter_non_production(query)
+    if not exclude_readme and not exclude_non_prod:
         return list(hits)
     return [
         hit
         for hit in hits
-        if not is_readme_path((getattr(hit, "payload", None) or {}).get("file_path"))
+        if (
+            not exclude_readme
+            or not is_readme_path((getattr(hit, "payload", None) or {}).get("file_path"))
+        )
+        and (
+            not exclude_non_prod
+            or not is_non_production_path((getattr(hit, "payload", None) or {}).get("file_path"))
+        )
     ]

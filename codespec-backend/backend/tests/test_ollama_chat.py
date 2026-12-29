@@ -30,6 +30,7 @@ def test_ollama_successful_chat_response():
     def handler(request):
         payload = request.content
         assert b'"model":"qwen3.5:4b"' in payload
+        assert b'"think":false' in payload
         assert b'"num_ctx":4096' in payload
         assert b'"num_predict":2048' in payload
         return httpx.Response(
@@ -170,3 +171,125 @@ def test_system_prompt_is_repository_neutral_and_grounded():
     assert "every distinct direct incoming caller" in prompt
     assert "actual multi-hop incoming CALLS path" in prompt
     assert "authority for line numbers" in prompt
+
+
+def test_ollama_keep_alive_and_connect_timeout():
+    captured_payloads = []
+
+    def handler(request):
+        captured_payloads.append(request.content)
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": "OK"}, "done": True},
+        )
+
+    provider = OllamaChatProvider(
+        base_url="http://ollama.test",
+        model="qwen3.5:4b",
+        timeout=120.0,
+        connect_timeout=3.0,
+        keep_alive="15m",
+        temperature=0.2,
+        num_ctx=4096,
+        num_predict=2048,
+        transport=httpx.MockTransport(handler),
+    )
+
+    assert provider._client.timeout.connect == 3.0
+    assert provider._client.timeout.read == 120.0
+
+    async def _run():
+        try:
+            await provider.generate("system", "user")
+        finally:
+            await provider.aclose()
+
+    asyncio.run(_run())
+    assert b'"keep_alive":"15m"' in captured_payloads[0]
+    assert b'"think":false' in captured_payloads[0]
+
+
+def test_ollama_keep_alive_omitted_when_unset():
+    captured_payloads = []
+
+    def handler(request):
+        captured_payloads.append(request.content)
+        return httpx.Response(
+            200,
+            json={"message": {"role": "assistant", "content": "OK"}, "done": True},
+        )
+
+    provider = make_provider(handler)
+
+    async def _run():
+        try:
+            await provider.generate("system", "user")
+        finally:
+            await provider.aclose()
+
+    asyncio.run(_run())
+    assert b'"keep_alive"' not in captured_payloads[0]
+
+
+def test_ollama_health_retries_transient_errors_then_succeeds():
+    attempts = {"count": 0}
+
+    def handler(request):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            raise httpx.ConnectError("transient connect error")
+        if attempts["count"] == 2:
+            return httpx.Response(503, json={"error": "loading"})
+        return httpx.Response(200, json={"models": []})
+
+    provider = OllamaChatProvider(
+        base_url="http://ollama.test",
+        model="qwen3.5:4b",
+        timeout=5.0,
+        connect_timeout=1.0,
+        health_retries=2,
+        health_retry_delay=0.0,
+        temperature=0.2,
+        num_ctx=4096,
+        num_predict=2048,
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def _run():
+        try:
+            return await provider.health(timeout=1.0)
+        finally:
+            await provider.aclose()
+
+    assert asyncio.run(_run()) is True
+    assert attempts["count"] == 3
+
+
+def test_ollama_health_does_not_retry_client_errors():
+    attempts = {"count": 0}
+
+    def handler(request):
+        attempts["count"] += 1
+        return httpx.Response(404, json={"error": "not found"})
+
+    provider = OllamaChatProvider(
+        base_url="http://ollama.test",
+        model="qwen3.5:4b",
+        timeout=5.0,
+        connect_timeout=1.0,
+        health_retries=2,
+        health_retry_delay=0.0,
+        temperature=0.2,
+        num_ctx=4096,
+        num_predict=2048,
+        transport=httpx.MockTransport(handler),
+    )
+
+    async def _run():
+        try:
+            return await provider.health(timeout=1.0)
+        finally:
+            await provider.aclose()
+
+    assert asyncio.run(_run()) is False
+    assert attempts["count"] == 1

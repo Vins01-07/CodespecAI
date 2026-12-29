@@ -198,7 +198,7 @@ def test_neo4j_driver_uses_connection_timeout_and_close_driver_resets(monkeypatc
 def test_lifespan_closes_neo4j_driver_on_shutdown(monkeypatch):
     import app.main as main_module
 
-    closed = {"count": 0}
+    closed = {"neo4j": 0, "ollama": 0}
     monkeypatch.setattr(main_module, "init_neo4j_schema", lambda: None)
     monkeypatch.setattr(
         main_module,
@@ -208,12 +208,65 @@ def test_lifespan_closes_neo4j_driver_on_shutdown(monkeypatch):
     monkeypatch.setattr(
         main_module,
         "close_driver",
-        lambda: closed.__setitem__("count", closed["count"] + 1),
+        lambda: closed.__setitem__("neo4j", closed["neo4j"] + 1),
     )
+
+    class FakeOllama:
+        async def aclose(self):
+            closed["ollama"] += 1
+
+    monkeypatch.setattr(main_module, "get_ollama_provider", lambda: FakeOllama())
 
     async def _run():
         async with lifespan(app):
-            assert closed["count"] == 0
-        assert closed["count"] == 1
+            assert closed["neo4j"] == 0
+            assert closed["ollama"] == 0
+        assert closed["neo4j"] == 1
+        assert closed["ollama"] == 1
 
     asyncio.run(_run())
+
+
+def test_lifespan_retries_startup_initialization_with_backoff(monkeypatch):
+    import app.main as main_module
+
+    attempts = {"neo4j": 0, "qdrant": 0}
+
+    def flaky_neo4j():
+        attempts["neo4j"] += 1
+        if attempts["neo4j"] < 3:
+            raise RuntimeError("neo4j starting")
+
+    def flaky_qdrant():
+        attempts["qdrant"] += 1
+        if attempts["qdrant"] < 2:
+            raise RuntimeError("qdrant starting")
+
+    sleep_delays: list[float] = []
+
+    async def fake_sleep(delay: float):
+        sleep_delays.append(delay)
+
+    class FakeOllama:
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr(main_module, "init_neo4j_schema", flaky_neo4j)
+    monkeypatch.setattr(
+        main_module,
+        "get_vector_store",
+        lambda: MagicMock(ensure_collection=flaky_qdrant),
+    )
+    monkeypatch.setattr(main_module, "close_driver", lambda: None)
+    monkeypatch.setattr(main_module, "get_ollama_provider", lambda: FakeOllama())
+    monkeypatch.setattr(main_module.asyncio, "sleep", fake_sleep)
+
+    async def _run():
+        async with lifespan(app):
+            assert app.state.neo4j_schema_ready is True
+            assert app.state.vector_store_ready is True
+
+    asyncio.run(_run())
+    assert attempts["neo4j"] == 3
+    assert attempts["qdrant"] == 2
+    assert sleep_delays == [1.0, 2.0, 1.0]

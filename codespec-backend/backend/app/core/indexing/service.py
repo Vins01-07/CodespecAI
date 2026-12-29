@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app.core.chunking.service import ChunkingError, CodeChunker
+from app.core.embeddings.service import TransientEmbeddingError
 from app.core.repository_identity import repository_id
 from app.core.vectors.indexer import SemanticIndexer
 from app.core.vectors.store import QdrantVectorStore
@@ -122,6 +123,12 @@ class RepositoryIndexingService:
                 files_indexed += 1
                 chunks_indexed += chunk_count
                 logger.debug("Indexed '%s': %d chunks generated", relative_path, chunk_count)
+            except TransientEmbeddingError:
+                logger.warning(
+                    "Transient embedding outage while indexing '%s'; aborting for task retry",
+                    relative_path,
+                )
+                raise
             except ChunkingError as exc:
                 logger.warning("Repository file skipped during indexing (%s): %s", relative_path, exc)
                 failed_file_details.append(

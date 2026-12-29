@@ -66,23 +66,27 @@ def _empty_response(repo_id: str, query_id: str) -> HybridRetrievalResponse:
     )
 
 
-def test_key_version_is_v7_and_old_v2_entries_are_not_reused():
+def test_key_version_is_v9_and_old_entries_are_not_reused():
     redis = ScanFakeRedis()
     cache = RedisContextCache(enabled=True, client=redis)
     repo_id = repository_id("https://github.com/RajDalvi08/Truthlens.git")
     query = "Who directly and indirectly calls analyze_bias?"
 
-    assert RedisContextCache.KEY_VERSION == "v7"
-    v7_key = cache.generate_key(
+    assert RedisContextCache.KEY_VERSION == "v9"
+    v9_key = cache.generate_key(
         repo_id, query, top_k=6, graph_depth=2, max_context_chars=12000
     )
-    assert ":v7:" in v7_key
+    assert ":v9:" in v9_key
 
-    v2_key = v7_key.replace(":v7:", ":v2:")
+    v8_key = v9_key.replace(":v9:", ":v8:")
+    v7_key = v9_key.replace(":v9:", ":v7:")
+    v2_key = v9_key.replace(":v9:", ":v2:")
+    redis.data[v8_key] = _empty_response(repo_id, "stale-v8").model_dump_json()
+    redis.data[v7_key] = _empty_response(repo_id, "stale-v7").model_dump_json()
     redis.data[v2_key] = _empty_response(repo_id, "stale-v2").model_dump_json()
 
-    # Lookup for v7 key must miss rather than returning stale v2 data
-    assert cache.get(v7_key, query=query) is None
+    # Lookup for v9 key must miss rather than returning stale v8/v7/v2 data
+    assert cache.get(v9_key, query=query) is None
 
 
 def test_cache_keys_distinguish_repo_query_and_parameters():

@@ -6,6 +6,7 @@ import logging
 import math
 import os
 import threading
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol
@@ -20,6 +21,13 @@ logger = logging.getLogger(__name__)
 
 class EmbeddingError(RuntimeError):
     """Raised when model loading, TEI request, or embedding output validation fails."""
+
+
+class TransientEmbeddingError(EmbeddingError):
+    """Raised when a retryable TEI outage/timeout persists across bounded retries."""
+
+
+_RETRYABLE_TEI_STATUS_CODES = frozenset({502, 503, 504})
 
 
 class EmbeddingProvider(Protocol):
@@ -48,6 +56,8 @@ class TEIEmbeddingProvider:
         endpoint: str = settings.TEI_ENDPOINT or "http://localhost:8080",
         vector_size: int = settings.QDRANT_VECTOR_SIZE,
         timeout_seconds: float = settings.TEI_TIMEOUT_SECONDS,
+        max_retries: int = 2,
+        retry_delay_seconds: float = 0.5,
         client: httpx.Client | None = None,
     ) -> None:
         if vector_size < 1:
@@ -55,6 +65,8 @@ class TEIEmbeddingProvider:
         self.endpoint = endpoint.rstrip("/")
         self.vector_size = vector_size
         self.timeout_seconds = timeout_seconds
+        self.max_retries = max(0, max_retries)
+        self.retry_delay_seconds = max(0.0, retry_delay_seconds)
         self._client = client
 
     def _get_client(self) -> httpx.Client:
@@ -71,26 +83,48 @@ class TEIEmbeddingProvider:
         url = f"{self.endpoint}/embed"
         payload = {"inputs": list(texts), "truncate": True}
         client = self._get_client()
+        attempts = self.max_retries + 1
 
-        try:
-            response = client.post(url, json=payload)
-            if response.status_code != 200:
-                raise EmbeddingError(
-                    f"TEI service returned HTTP {response.status_code}: {response.text[:200]}"
+        for attempt in range(attempts):
+            try:
+                response = client.post(url, json=payload)
+                if response.status_code in _RETRYABLE_TEI_STATUS_CODES:
+                    if attempt < attempts - 1:
+                        if self.retry_delay_seconds > 0:
+                            time.sleep(self.retry_delay_seconds * (2 ** attempt))
+                        continue
+                    raise TransientEmbeddingError(
+                        f"TEI service returned HTTP {response.status_code}: {response.text[:200]}"
+                    )
+                if response.status_code != 200:
+                    raise EmbeddingError(
+                        f"TEI service returned HTTP {response.status_code}: {response.text[:200]}"
+                    )
+                raw_vectors = response.json()
+                if not isinstance(raw_vectors, list) or len(raw_vectors) != len(texts):
+                    raise EmbeddingError("TEI output count does not match input count")
+
+                return [normalize_vector(vec, self.vector_size) for vec in raw_vectors]
+            except (httpx.RequestError, httpx.TimeoutException) as exc:
+                logger.warning(
+                    "TEI request failed to %s (attempt %d/%d, %s)",
+                    url,
+                    attempt + 1,
+                    attempts,
+                    type(exc).__name__,
                 )
-            raw_vectors = response.json()
-            if not isinstance(raw_vectors, list) or len(raw_vectors) != len(texts):
-                raise EmbeddingError("TEI output count does not match input count")
+                if attempt < attempts - 1:
+                    if self.retry_delay_seconds > 0:
+                        time.sleep(self.retry_delay_seconds * (2 ** attempt))
+                    continue
+                raise TransientEmbeddingError(f"TEI service unavailable at {url}") from exc
+            except EmbeddingError:
+                raise
+            except Exception as exc:
+                logger.warning("TEI inference failed (%s)", type(exc).__name__)
+                raise EmbeddingError("TEI embedding failed") from exc
 
-            return [normalize_vector(vec, self.vector_size) for vec in raw_vectors]
-        except (httpx.RequestError, httpx.TimeoutException) as exc:
-            logger.warning("TEI request failed to %s (%s)", url, type(exc).__name__)
-            raise EmbeddingError(f"TEI service unavailable at {url}") from exc
-        except EmbeddingError:
-            raise
-        except Exception as exc:
-            logger.warning("TEI inference failed (%s)", type(exc).__name__)
-            raise EmbeddingError("TEI embedding failed") from exc
+        raise TransientEmbeddingError(f"TEI service unavailable at {url}")
 
     def health(self) -> bool:
         """Check if TEI service is healthy and responsive."""

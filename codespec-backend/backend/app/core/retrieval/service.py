@@ -13,12 +13,20 @@ from app.core.retrieval.cache import RedisContextCache
 from app.core.retrieval.filtering import (
     _CALLERS_QUERY_RE,
     _is_calls_path,
+    detect_execution_flow_scope,
     filter_graph_evidence,
     filter_readme_evidence,
     filter_readme_hits,
     is_call_chain_query,
+    is_excluded_for_execution_scope,
+    is_graph_construction_query,
+    is_indexing_ingestion_path,
+    is_indexing_ingestion_query,
+    is_non_production_path,
+    is_unrelated_to_indexing_flow,
     is_readme_path,
     readme_exclusion_requested,
+    should_filter_non_production,
 )
 from app.core.retrieval.graph import GraphRetrievalError, Neo4jGraphRetriever
 from app.core.retrieval.symbols import (
@@ -35,8 +43,11 @@ from app.models.retrieval import (
 
 logger = logging.getLogger(__name__)
 
-CALL_CHAIN_MAX_GRAPH_EVIDENCE = 50
+CALL_CHAIN_MAX_GRAPH_EVIDENCE = 100
 CALL_CHAIN_EXPAND_MIN_LIMIT = 200
+CALL_CHAIN_BROAD_MAX_SEEDS = 20
+CALL_CHAIN_BROAD_MIN_DEPTH = 3
+CALL_CHAIN_SEMANTIC_INDEXING_MIN_DEPTH = 6
 
 
 class RetrievalUnavailable(RuntimeError):
@@ -77,7 +88,7 @@ class HybridRetrievalService:
         if not repo_url.strip() or not query.strip():
             raise ValueError("Repository key and query are required")
         top_k = min(max(top_k, 1), 50)
-        graph_depth = min(max(graph_depth, 0), 4)
+        graph_depth = min(max(graph_depth, 0), 6)
         max_context_chars = min(max(max_context_chars, 100), 200000)
         repo_id = repository_id(repo_url)
 
@@ -99,13 +110,22 @@ class HybridRetrievalService:
         # 2. Execute Hybrid Retrieval Pipeline
         try:
             query_vector = self.embedding_provider.embed_texts([query])[0]
+            semantic_fetch_limit = (
+                min(max(top_k * 8, 50), 200)
+                if should_filter_non_production(query)
+                else top_k
+            )
             semantic_hits = self.vector_store.search(
-                repo_id, query_vector, top_k=top_k, score_threshold=self.score_threshold
+                repo_id,
+                query_vector,
+                top_k=semantic_fetch_limit,
+                score_threshold=self.score_threshold,
             )
             semantic_ranks = {
                 hit.point_id: rank for rank, hit in enumerate(semantic_hits, start=1)
             }
-            semantic_hits = filter_readme_hits(semantic_hits, query)
+            filtered_semantic_hits = filter_readme_hits(semantic_hits, query)
+            semantic_hits = filtered_semantic_hits[:top_k]
 
             query_symbols = extract_query_symbols(query)
             exact_hits: list[VectorHit] = []
@@ -144,13 +164,23 @@ class HybridRetrievalService:
                     and hit.payload.get("entity_type") in seed_entity_types
                 )
             )
+            expanded_semantic_seed_ids = list(
+                dict.fromkeys(
+                    str(hit.payload.get("entity_id"))
+                    for hit in filtered_semantic_hits
+                    if hit.payload.get("entity_id")
+                    and hit.payload.get("entity_type") in seed_entity_types
+                )
+            )[:CALL_CHAIN_BROAD_MAX_SEEDS]
             graph_name_seed_ids: list[str] = []
             graph_symbol_lookup = getattr(self.graph_retriever, "find_entities_by_name", None)
             if query_symbols and callable(graph_symbol_lookup):
+                exclude_non_prod = should_filter_non_production(query)
                 graph_name_seed_ids = [
                     str(entity_id)
                     for entity_id in graph_symbol_lookup(repo_url, query_symbols, limit=50)
                     if entity_id
+                    and (not exclude_non_prod or not is_non_production_path(str(entity_id)))
                 ]
 
             authoritative_seed_ids = list(
@@ -173,30 +203,149 @@ class HybridRetrievalService:
                 else []
             )
             call_chain_mode = is_call_chain_query(query)
+            execution_scope = detect_execution_flow_scope(query) if call_chain_mode else None
             allow_incoming_calls = bool(_CALLERS_QUERY_RE.search(query))
+            api_entry_seeds: list[str] = []
 
             if call_chain_mode:
-                seed_ids = (
-                    authoritative_seed_ids if authoritative_seed_ids else semantic_seed_ids
+                is_broad_forward_query = (
+                    not allow_incoming_calls and not explicit_symbols
                 )
+                if is_broad_forward_query:
+                    candidate_seeds = list(
+                        dict.fromkeys(
+                            [*authoritative_seed_ids, *expanded_semantic_seed_ids]
+                        )
+                    )
+                    if is_indexing_ingestion_query(query) or execution_scope is not None:
+                        scoped_seeds = [
+                            eid
+                            for eid in candidate_seeds
+                            if is_indexing_ingestion_path(eid)
+                            and not is_excluded_for_execution_scope(eid, execution_scope or "indexing_ingestion")
+                        ]
+                        if scoped_seeds:
+                            candidate_seeds = scoped_seeds
+                        else:
+                            candidate_seeds = [
+                                eid
+                                for eid in candidate_seeds
+                                if not is_excluded_for_execution_scope(eid, execution_scope or "indexing_ingestion")
+                            ]
+                    seed_ids = candidate_seeds[:CALL_CHAIN_BROAD_MAX_SEEDS]
+                else:
+                    seed_ids = (
+                        authoritative_seed_ids
+                        if authoritative_seed_ids
+                        else semantic_seed_ids
+                    )
+                    if is_indexing_ingestion_query(query) or execution_scope is not None:
+                        seed_ids = [
+                            eid
+                            for eid in seed_ids
+                            if not is_excluded_for_execution_scope(eid, execution_scope or "indexing_ingestion")
+                        ]
+                if (
+                    not allow_incoming_calls
+                    and (is_indexing_ingestion_query(query) or execution_scope is not None)
+                    and callable(graph_symbol_lookup)
+                ):
+                    exclude_non_prod = should_filter_non_production(query)
+                    if execution_scope == "semantic_indexing":
+                        api_entry_names = ["index_repository"]
+                    elif execution_scope == "git_ingestion":
+                        api_entry_names = ["ingest_git"]
+                    elif execution_scope == "zip_ingestion":
+                        api_entry_names = ["ingest_zip"]
+                    else:
+                        api_entry_names = ["ingest_git", "ingest_zip", "index_repository"]
+                    api_entry_seeds = [
+                        str(entity_id)
+                        for entity_id in graph_symbol_lookup(
+                            repo_url,
+                            api_entry_names,
+                            limit=20,
+                        )
+                        if entity_id
+                        and (
+                            not exclude_non_prod
+                            or not is_non_production_path(str(entity_id))
+                        )
+                        and (
+                            "/" + str(entity_id).replace("\\", "/").split("::", 1)[0].lstrip("./").casefold()
+                        ).endswith("/api/routes/repos.py")
+                    ]
+                    if api_entry_seeds:
+                        if execution_scope == "semantic_indexing":
+                            # Expand deterministically from the selected API entry point only.
+                            seed_ids = list(dict.fromkeys(api_entry_seeds))
+                        else:
+                            seed_ids = list(dict.fromkeys([*api_entry_seeds, *seed_ids]))
+                if (
+                    not allow_incoming_calls
+                    and (
+                        execution_scope == "graph_construction"
+                        or (
+                            execution_scope in {None, "indexing_ingestion"}
+                            and is_graph_construction_query(query)
+                        )
+                    )
+                    and callable(graph_symbol_lookup)
+                ):
+                    exclude_non_prod = should_filter_non_production(query)
+                    graph_builder_seeds = [
+                        str(entity_id)
+                        for entity_id in graph_symbol_lookup(
+                            repo_url,
+                            ["ingest_full_repo"],
+                            limit=20,
+                        )
+                        if entity_id
+                        and (
+                            not exclude_non_prod
+                            or not is_non_production_path(str(entity_id))
+                        )
+                    ]
+                    if not graph_builder_seeds:
+                        graph_builder_seeds = [
+                            str(entity_id)
+                            for entity_id in graph_symbol_lookup(
+                                repo_url,
+                                ["_link_calls"],
+                                limit=20,
+                            )
+                            if entity_id
+                            and (
+                                not exclude_non_prod
+                                or not is_non_production_path(str(entity_id))
+                            )
+                        ]
+                    seed_ids = list(dict.fromkeys([*seed_ids, *graph_builder_seeds]))
             else:
                 seed_ids = list(
                     dict.fromkeys([*exact_seed_ids, *semantic_seed_ids, *graph_name_seed_ids])
                 )
 
-            effective_graph_depth = (
-                max(graph_depth, 2)
-                if graph_depth > 0 and call_chain_mode
-                else graph_depth
-            )
+            if graph_depth > 0 and call_chain_mode:
+                if execution_scope == "semantic_indexing" and not allow_incoming_calls:
+                    min_depth = CALL_CHAIN_SEMANTIC_INDEXING_MIN_DEPTH
+                elif not allow_incoming_calls and (not explicit_symbols or api_entry_seeds):
+                    min_depth = CALL_CHAIN_BROAD_MIN_DEPTH
+                else:
+                    min_depth = 2
+                effective_graph_depth = max(graph_depth, min_depth)
+            else:
+                effective_graph_depth = graph_depth
             expand_limit = (
                 min(max(top_k * 10, CALL_CHAIN_EXPAND_MIN_LIMIT), 500)
                 if call_chain_mode
                 else top_k * 10
             )
             expand_kwargs: dict[str, object] = {}
-            if call_chain_mode and self._expand_accepts_relationship_types():
+            if call_chain_mode and self._expand_accepts_param("relationship_types"):
                 expand_kwargs["relationship_types"] = ("CALLS",)
+            if call_chain_mode and self._expand_accepts_param("direction"):
+                expand_kwargs["direction"] = "incoming" if allow_incoming_calls else "outgoing"
             graph_evidence = self.graph_retriever.expand(
                 repo_url,
                 seed_ids,
@@ -226,18 +375,29 @@ class HybridRetrievalService:
             else:
                 max_graph_evidence = base_graph_limit
             if len(graph_evidence) > max_graph_evidence:
-                if call_chain_mode and len(eligible_seed_set) >= 2:
-                    bridge_paths = [
+                if call_chain_mode and (len(eligible_seed_set) >= 2 or api_entry_seeds):
+                    api_entry_seed_set = set(api_entry_seeds)
+                    priority_paths = [
                         evidence
                         for evidence in graph_evidence
-                        if len(set(evidence.path.entity_ids) & eligible_seed_set) >= 2
+                        if (
+                            evidence.path.entity_ids
+                            and evidence.path.entity_ids[0] in api_entry_seed_set
+                        )
+                        or len(set(evidence.path.entity_ids) & eligible_seed_set) >= 2
                     ]
                     other_paths = [
                         evidence
                         for evidence in graph_evidence
-                        if len(set(evidence.path.entity_ids) & eligible_seed_set) < 2
+                        if not (
+                            (
+                                evidence.path.entity_ids
+                                and evidence.path.entity_ids[0] in api_entry_seed_set
+                            )
+                            or len(set(evidence.path.entity_ids) & eligible_seed_set) >= 2
+                        )
                     ]
-                    graph_evidence = (bridge_paths + other_paths)[:max_graph_evidence]
+                    graph_evidence = (priority_paths + other_paths)[:max_graph_evidence]
                 else:
                     graph_evidence = graph_evidence[:max_graph_evidence]
             known_hit_entities = {
@@ -439,17 +599,20 @@ class HybridRetrievalService:
 
         return response
 
-    def _expand_accepts_relationship_types(self) -> bool:
+    def _expand_accepts_param(self, param_name: str) -> bool:
         try:
             sig = inspect.signature(self.graph_retriever.expand)
         except (TypeError, ValueError):
             return False
         params = sig.parameters
-        if "relationship_types" in params:
+        if param_name in params:
             return True
         return any(
             param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()
         )
+
+    def _expand_accepts_relationship_types(self) -> bool:
+        return self._expand_accepts_param("relationship_types")
 
     @staticmethod
     def _is_direct_outgoing_calls_path(path: RetrievalGraphPath) -> bool:

@@ -16,7 +16,7 @@ from app.api.deps import (
 from app.config import settings
 from app.core.graph.neo4j_client import get_session
 
-DEFAULT_HEALTH_TIMEOUT_SECONDS = 2.0
+DEFAULT_HEALTH_TIMEOUT_SECONDS = 5.0
 
 
 def _elapsed_ms(start: float) -> int:
@@ -95,9 +95,20 @@ async def _run_check(
 
 
 async def check_readiness(
-    timeout_seconds: float = DEFAULT_HEALTH_TIMEOUT_SECONDS,
+    timeout_seconds: float | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run all dependency readiness checks concurrently and return (http_status, payload)."""
+    effective_timeout = (
+        settings.HEALTH_CHECK_TIMEOUT_SECONDS
+        if timeout_seconds is None
+        else timeout_seconds
+    )
+    neo4j_timeout = (
+        max(effective_timeout, settings.NEO4J_CONNECTION_TIMEOUT_SECONDS)
+        if timeout_seconds is None
+        else timeout_seconds
+    )
+
     embedding_mode = settings.EMBEDDING_PROVIDER.lower()
     tei_configured = bool(settings.TEI_ENDPOINT) and _tei_provider is not None
     tei_disabled = not tei_configured or embedding_mode == "local"
@@ -111,36 +122,36 @@ async def check_readiness(
             "neo4j",
             required=True,
             disabled=False,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=neo4j_timeout,
             probe=_check_neo4j_sync,
         ),
         _run_check(
             "qdrant",
             required=True,
             disabled=False,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=effective_timeout,
             probe=_check_qdrant_sync,
         ),
         _run_check(
             "redis",
             required=not redis_disabled,
             disabled=redis_disabled,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=effective_timeout,
             probe=_check_redis_sync,
         ),
         _run_check(
             "tei",
             required=tei_required,
             disabled=tei_disabled,
-            timeout_seconds=timeout_seconds,
+            timeout_seconds=effective_timeout,
             probe=_check_tei_sync,
         ),
         _run_check(
             "ollama",
             required=False,
             disabled=ollama_disabled,
-            timeout_seconds=timeout_seconds,
-            probe=lambda: _check_ollama_async(timeout_seconds),
+            timeout_seconds=effective_timeout,
+            probe=lambda: _check_ollama_async(effective_timeout),
             is_async=True,
         ),
     )

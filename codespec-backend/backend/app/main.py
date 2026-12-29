@@ -16,7 +16,9 @@ Routes:
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -26,7 +28,7 @@ from fastapi.responses import JSONResponse
 from app.config import settings
 from app.core.health import check_readiness
 from app.db.neo4j import close_driver, init_neo4j_schema
-from app.api.deps import get_vector_store
+from app.api.deps import get_ollama_provider, get_vector_store
 from app.api.routes import repos, graph, impact, chat, diagrams, rag, retrieval
 
 logging.basicConfig(
@@ -36,26 +38,63 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+async def _run_with_backoff(
+    name: str,
+    operation: Callable[[], object],
+    *,
+    max_attempts: int = 5,
+    initial_delay: float = 1.0,
+    max_delay: float = 8.0,
+) -> bool:
+    """Run a synchronous startup operation with bounded exponential backoff."""
+    delay = initial_delay
+    for attempt in range(1, max_attempts + 1):
+        try:
+            await asyncio.to_thread(operation)
+            return True
+        except Exception as exc:
+            if attempt == max_attempts:
+                logger.warning(
+                    "%s failed after %d attempts (%s)",
+                    name,
+                    max_attempts,
+                    type(exc).__name__,
+                )
+                return False
+            logger.warning(
+                "%s attempt %d/%d failed (%s); retrying in %.1fs",
+                name,
+                attempt,
+                max_attempts,
+                type(exc).__name__,
+                delay,
+            )
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, max_delay)
+    return False
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):  # type: ignore[type-arg]
     """Run startup / shutdown tasks around the application lifecycle."""
     logger.info("CodeSpec AI starting up …")
-    try:
-        init_neo4j_schema()
+    app.state.neo4j_schema_ready = await _run_with_backoff(
+        "Neo4j schema init", init_neo4j_schema
+    )
+    if app.state.neo4j_schema_ready:
         logger.info("Neo4j schema initialised ✓")
-    except Exception as exc:
-        logger.warning("Neo4j schema init failed (service may not be ready): %s", exc)
-    app.state.vector_store_ready = False
-    try:
-        get_vector_store().ensure_collection()
-        app.state.vector_store_ready = True
-    except Exception as exc:
-        logger.warning("Qdrant initialization failed (%s)", type(exc).__name__)
+    app.state.vector_store_ready = await _run_with_backoff(
+        "Qdrant collection init", lambda: get_vector_store().ensure_collection()
+    )
     yield
     try:
         close_driver()
     except Exception as exc:
         logger.warning("Neo4j driver close failed (%s)", type(exc).__name__)
+    try:
+        await get_ollama_provider().aclose()
+    except Exception as exc:
+        logger.warning("Ollama HTTP client close failed (%s)", type(exc).__name__)
     logger.info("CodeSpec AI shutting down.")
 
 

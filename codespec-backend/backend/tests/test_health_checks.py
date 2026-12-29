@@ -220,3 +220,34 @@ def test_dependency_exception_does_not_crash_or_leak_secrets(monkeypatch):
     body = resp.json()
     assert body["dependencies"]["neo4j"]["status"] == "error"
     assert body["dependencies"]["neo4j"]["error"] == "unavailable"
+
+
+def test_readiness_uses_configured_timeout_and_neo4j_floor(monkeypatch):
+    _patch_all_healthy(monkeypatch)
+    monkeypatch.setattr(health_module.settings, "HEALTH_CHECK_TIMEOUT_SECONDS", 3.0)
+    monkeypatch.setattr(health_module.settings, "NEO4J_CONNECTION_TIMEOUT_SECONDS", 5.0)
+
+    captured_timeouts: dict[str, float] = {}
+
+    async def fake_run_check(
+        name,
+        *,
+        required,
+        disabled,
+        timeout_seconds,
+        probe,
+        is_async=False,
+    ):
+        captured_timeouts[name] = timeout_seconds
+        return name, {"status": "ok", "required": required, "latency_ms": 1}
+
+    monkeypatch.setattr(health_module, "_run_check", fake_run_check)
+
+    status_code, payload = asyncio.run(health_module.check_readiness())
+    assert status_code == 200
+    assert payload["status"] == "ok"
+    assert captured_timeouts["neo4j"] == 5.0
+    assert captured_timeouts["qdrant"] == 3.0
+    assert captured_timeouts["redis"] == 3.0
+    assert captured_timeouts["tei"] == 3.0
+    assert captured_timeouts["ollama"] == 3.0

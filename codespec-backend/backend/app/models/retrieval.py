@@ -11,7 +11,7 @@ class HybridRetrievalRequest(BaseModel):
     repo_url: str = Field(..., min_length=1, max_length=2048)
     query: str = Field(..., min_length=1, max_length=4000)
     top_k: int = Field(default=settings.INDEX_TOP_K, ge=1, le=50)
-    graph_depth: int = Field(default=1, ge=0, le=4)
+    graph_depth: int = Field(default=1, ge=0, le=6)
     max_context_chars: int = Field(default=settings.INDEX_MAX_CONTEXT_CHARS, ge=100, le=200000)
 
 

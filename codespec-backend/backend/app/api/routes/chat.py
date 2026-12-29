@@ -21,8 +21,15 @@ from app.core.llm.prompts import EXECUTION_FLOW_EXPLANATION_SYSTEM_PROMPT
 from app.core.retrieval.context import (
     build_rag_context_with_evidence,
     format_execution_flow_report,
+    format_verified_execution_flow_explanation,
+    validate_execution_flow_explanation,
 )
-from app.core.retrieval.service import HybridRetrievalService, RetrievalUnavailable
+from app.core.retrieval.filtering import _CALLERS_QUERY_RE, is_call_chain_query
+from app.core.retrieval.service import (
+    CALL_CHAIN_MAX_GRAPH_EVIDENCE,
+    HybridRetrievalService,
+    RetrievalUnavailable,
+)
 from app.models.chat import (
     ChatAskRequest,
     ChatAskResponse,
@@ -104,21 +111,38 @@ async def ask(
             detail="Repository retrieval is temporarily unavailable",
         ) from exc
 
+    is_forward_execution_flow = (
+        is_call_chain_query(body.question) and not _CALLERS_QUERY_RE.search(body.question)
+    )
     built_context = build_rag_context_with_evidence(
         retrieval,
         body.question,
         settings.AI_MAX_CONTEXT_CHARS,
+        compact_execution_flow=is_forward_execution_flow,
+    )
+    max_graph_cap = getattr(
+        retrieval_service,
+        "call_chain_max_graph_evidence",
+        CALL_CHAIN_MAX_GRAPH_EVIDENCE,
+    )
+    graph_evidence_truncated = (
+        (is_forward_execution_flow and len(retrieval.graph_evidence) >= max_graph_cap)
+        or "omitted to fit the context limit" in built_context.text
+        or "CALLS graph summary truncated" in built_context.text
+        or "[Graph evidence truncated" in built_context.text
+    )
+    source_chunks_truncated = (
+        bool(getattr(retrieval, "truncated", False))
+        or "[Snippet truncated" in built_context.text
+        or "[Retrieved snippet truncated]" in built_context.text
     )
     execution_flow_report = format_execution_flow_report(
         body.question,
         retrieval.graph_evidence,
-        truncated=(
-            "omitted to fit the context limit" in built_context.text
-            or "CALLS graph summary truncated" in built_context.text
-        ),
+        truncated=graph_evidence_truncated,
     )
     generation = None
-    if not built_context.items and not built_context.graph_evidence:
+    if not built_context.items and not built_context.graph_evidence and not execution_flow_report:
         answer = (
             "Information is insufficient: no relevant source or graph evidence "
             "was available within the context limit for this repository and question."
@@ -131,12 +155,27 @@ async def ask(
         )
         llm_prompt = built_context.text
         if execution_flow_report:
+            truncation_notes: list[str] = []
+            if graph_evidence_truncated:
+                truncation_notes.append(
+                    "Graph evidence is truncated, so explicitly state that this execution flow is partial."
+                )
+            elif source_chunks_truncated:
+                truncation_notes.append(
+                    "Some source snippets were omitted or truncated, so do not describe unretrieved function bodies."
+                )
+            truncation_note = (" " + " ".join(truncation_notes)) if truncation_notes else ""
             llm_prompt = (
                 f"{built_context.text}\n\n"
                 "Instruction: The exact CALLS path counts and full hop-grouped path listing "
                 "are already rendered deterministically by the backend. Do NOT repeat the "
                 "path list, hop headings, or counts. Provide only a concise narrative "
-                "execution-flow explanation grounded in the retrieved source snippets."
+                "execution-flow explanation grounded strictly in the retrieved CALLS paths "
+                "and source snippets. Never reverse caller/callee direction, never infer "
+                "sequential execution order from unordered paths, distinguish direct (hop 1) "
+                "from second-level (hop 2) calls, preserve exact file paths and function names, "
+                "do not invent missing stages, and avoid unsupported descriptions of internal "
+                f"function behavior.{truncation_note}"
             )
         try:
             generation = await ollama.generate_result(
@@ -145,6 +184,21 @@ async def ask(
             )
             if execution_flow_report:
                 explanation = _strip_duplicate_execution_flow_sections(generation.answer)
+                is_valid, violations = validate_execution_flow_explanation(
+                    explanation,
+                    retrieval.graph_evidence,
+                    built_context.items,
+                )
+                if not is_valid:
+                    logger.warning(
+                        "Replacing ungrounded LLM execution-flow explanation (violations=%s)",
+                        violations,
+                    )
+                    explanation = format_verified_execution_flow_explanation(
+                        body.question,
+                        retrieval.graph_evidence,
+                        truncated=graph_evidence_truncated,
+                    )
                 answer = (
                     f"{execution_flow_report}\n\n"
                     f"**EXECUTION FLOW EXPLANATION**\n{explanation}"

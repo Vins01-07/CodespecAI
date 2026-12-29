@@ -57,30 +57,57 @@ class OllamaChatProvider:
         num_ctx: int,
         num_predict: int,
         max_concurrency: int = 1,
+        keep_alive: str | None = None,
+        connect_timeout: float = 5.0,
+        health_retries: int = 2,
+        health_retry_delay: float = 0.25,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout = timeout
+        self.connect_timeout = min(connect_timeout, timeout)
         self.temperature = temperature
         self.num_ctx = num_ctx
         self.num_predict = num_predict
+        self.keep_alive = keep_alive.strip() if isinstance(keep_alive, str) and keep_alive.strip() else None
+        self.health_retries = max(0, health_retries)
+        self.health_retry_delay = max(0.0, health_retry_delay)
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout),
+            timeout=httpx.Timeout(timeout, connect=self.connect_timeout),
             transport=transport,
         )
 
+    async def aclose(self) -> None:
+        """Close the shared asynchronous HTTP client."""
+        await self._client.aclose()
+
     async def health(self, timeout: float = 2.0) -> bool:
-        """Check whether the Ollama server is reachable within a short timeout."""
-        try:
-            response = await self._client.get(
-                f"{self.base_url}/api/tags",
-                timeout=min(timeout, self.timeout),
-            )
-            return response.status_code == 200
-        except Exception:
-            return False
+        """Check whether the Ollama server is reachable with bounded transient retries."""
+        request_timeout = httpx.Timeout(
+            min(timeout, self.timeout),
+            connect=min(self.connect_timeout, timeout, self.timeout),
+        )
+        attempts = self.health_retries + 1
+        for attempt in range(attempts):
+            try:
+                response = await self._client.get(
+                    f"{self.base_url}/api/tags",
+                    timeout=request_timeout,
+                )
+                if response.status_code == 200:
+                    return True
+                if response.status_code < 500:
+                    return False
+            except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError):
+                pass
+            except Exception:
+                return False
+
+            if attempt < attempts - 1 and self.health_retry_delay > 0:
+                await asyncio.sleep(self.health_retry_delay * (2 ** attempt))
+        return False
 
     async def generate(self, system_prompt: str, user_prompt: str) -> str:
         result = await self.generate_result(system_prompt, user_prompt)
@@ -91,20 +118,22 @@ class OllamaChatProvider:
     async def generate_result(
         self, system_prompt: str, user_prompt: str
     ) -> OllamaGenerationResult:
-        payload = {
-    "model": self.model,
-    "messages": [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": user_prompt},
-    ],
-    "think": False,
-    "stream": False,
-    "options": {
-        "temperature": self.temperature,
-        "num_ctx": self.num_ctx,
-        "num_predict": self.num_predict,
-    },
-}
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "think": False,
+            "stream": False,
+            "options": {
+                "temperature": self.temperature,
+                "num_ctx": self.num_ctx,
+                "num_predict": self.num_predict,
+            },
+        }
+        if self.keep_alive is not None:
+            payload["keep_alive"] = self.keep_alive
         url = f"{self.base_url}/api/chat"
 
         async with self._semaphore:

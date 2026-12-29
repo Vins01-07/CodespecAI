@@ -84,6 +84,7 @@ class BaseParser(ABC):
         functions = self._extract_functions(root, source, norm_path)
         classes = self._extract_classes(root, source, norm_path)
         imports = self._extract_imports(root, source)
+        module_bindings = self._extract_module_bindings(root, source)
 
         return FileSummary(
             path=norm_path,
@@ -91,7 +92,12 @@ class BaseParser(ABC):
             functions=functions,
             classes=classes,
             imports=imports,
+            module_bindings=module_bindings,
         )
+
+    def _extract_module_bindings(self, root: "Node", source: bytes) -> dict[str, str]:
+        """Optional hook to extract module-level receiver -> class type bindings."""
+        return {}
 
     # ------------------------------------------------------------------
     # Shared helpers (available to all subclasses)

@@ -37,7 +37,9 @@ from app.core.chunking.service import CodeChunker
 from app.core.embeddings.service import (
     BGEM3EmbeddingProvider,
     DualModeEmbeddingProvider,
+    EmbeddingError,
     TEIEmbeddingProvider,
+    TransientEmbeddingError,
 )
 
 from app.core.indexing.service import RepositoryIndexingService
@@ -65,7 +67,12 @@ def _is_retryable_index_error(error: Exception) -> bool:
         RepositoryLockBusy,
     )
 
-    if isinstance(error, transient_errors):
+    if isinstance(error, (TransientEmbeddingError, *transient_errors)):
+        return True
+
+    if isinstance(error, EmbeddingError) and isinstance(
+        error.__cause__, transient_errors
+    ):
         return True
 
     return isinstance(error, VectorStoreError) and isinstance(

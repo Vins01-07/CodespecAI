@@ -86,8 +86,9 @@ class Neo4jGraphRetriever:
         depth: int = 1,
         limit: int = 100,
         relationship_types: tuple[str, ...] | list[str] | None = None,
+        direction: str | None = None,
     ) -> list[GraphEvidence]:
-        depth_limit = min(max(depth, 0), 4)
+        depth_limit = min(max(depth, 0), 6)
         result_limit = min(max(limit, 1), 500)
         if relationship_types is None:
             active_relationship_types = list(_RELATIONSHIP_TYPES)
@@ -97,6 +98,7 @@ class Neo4jGraphRetriever:
                     rel for rel in relationship_types if rel in _RELATIONSHIP_TYPES
                 )
             )
+        active_direction = direction if direction in {"outgoing", "incoming"} else None
         frontier = list(dict.fromkeys(entity_id for entity_id in seed_entity_ids if entity_id))
         seed_set = set(frontier)
         visited = set(frontier)
@@ -108,12 +110,18 @@ class Neo4jGraphRetriever:
         if not frontier or depth_limit == 0 or not active_relationship_types:
             return evidence
 
-        query = """
-            MATCH (source {repo_url: $repo_url})
+        direction_clause = ""
+        if active_direction == "outgoing":
+            direction_clause = "\n              AND startNode(rel) = source"
+        elif active_direction == "incoming":
+            direction_clause = "\n              AND endNode(rel) = source"
+
+        query = f"""
+            MATCH (source {{repo_url: $repo_url}})
             WHERE coalesce(source.id, source.path) IN $source_ids
             MATCH (source)-[rel]-(neighbor)
             WHERE type(rel) IN $relationship_types
-              AND neighbor.repo_url = $repo_url
+              AND neighbor.repo_url = $repo_url{direction_clause}
             RETURN coalesce(source.id, source.path) AS source_id,
                    coalesce(neighbor.id, neighbor.path) AS entity_id,
                    labels(neighbor)[0] AS entity_kind,
@@ -151,6 +159,9 @@ class Neo4jGraphRetriever:
                     next_frontier: list[str] = []
                     for record in records:
                         values = dict(record)
+                        edge_direction = str(values.get("direction") or "")
+                        if active_direction is not None and edge_direction != active_direction:
+                            continue
                         entity_id = str(values.get("entity_id") or "")
                         source_id = str(values.get("source_id") or "")
                         if not entity_id or source_id not in paths:
@@ -161,7 +172,7 @@ class Neo4jGraphRetriever:
                                 continue
                         entity_path = parent_entities + [entity_id]
                         relationships = parent_relationships + [str(values["rel_type"])]
-                        directions = parent_directions + [str(values["direction"])]
+                        directions = parent_directions + [edge_direction]
                         path_key = (
                             tuple(entity_path),
                             tuple(relationships),

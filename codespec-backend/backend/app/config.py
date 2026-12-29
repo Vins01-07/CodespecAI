@@ -82,6 +82,7 @@ class Settings(BaseSettings):
 
     NEO4J_QUERY_TIMEOUT_SECONDS: float = Field(default=15.0, gt=0)
     NEO4J_CONNECTION_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0)
+    HEALTH_CHECK_TIMEOUT_SECONDS: float = Field(default=5.0, gt=0)
     TASK_STALE_TIMEOUT_SECONDS: int = Field(default=600, ge=30)
     TASK_PENDING_TIMEOUT_SECONDS: int = Field(default=1800, ge=60)
     REDIS_CACHE_ENABLED: bool = True
@@ -90,6 +91,10 @@ class Settings(BaseSettings):
     OLLAMA_BASE_URL: str = "http://host.docker.internal:11434"
     OLLAMA_MODEL: str = "qwen3.5:4b"
     OLLAMA_TIMEOUT: float = Field(default=120.0, gt=0)
+    OLLAMA_CONNECT_TIMEOUT: float = Field(default=5.0, gt=0)
+    OLLAMA_KEEP_ALIVE: str | None = "10m"
+    OLLAMA_HEALTH_RETRIES: int = Field(default=2, ge=0, le=5)
+    OLLAMA_HEALTH_RETRY_DELAY_SECONDS: float = Field(default=0.25, ge=0)
     OLLAMA_TEMPERATURE: float = Field(default=0.2, ge=0.0, le=2.0)
     OLLAMA_NUM_PREDICT: int = Field(default=2048, ge=64, le=8192)
     OLLAMA_NUM_CTX: int = Field(default=4096, ge=1024, le=32768)

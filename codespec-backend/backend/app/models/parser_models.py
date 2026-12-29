@@ -62,6 +62,7 @@ class FileSummary:
     functions: list[FunctionDef] = field(default_factory=list)
     classes: list[ClassDef] = field(default_factory=list)
     imports: list[ImportDef] = field(default_factory=list)
+    module_bindings: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         self.path = self.path.replace("\\", "/")

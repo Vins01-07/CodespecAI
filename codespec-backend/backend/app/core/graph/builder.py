@@ -85,6 +85,7 @@ class RepoSymbolTable:
         self.resolved_file_imports: dict[str, set[str]] = {}
         self.imported_symbols: dict[str, dict[str, str]] = {}
         self.module_aliases: dict[str, dict[str, str]] = {}
+        self.module_bindings_by_file: dict[str, dict[str, str]] = {}
 
         self._build_indexes()
         self._resolve_all_imports()
@@ -109,6 +110,7 @@ class RepoSymbolTable:
 
             self.classes_by_file.setdefault(path, {})
             self.top_level_funcs_by_file.setdefault(path, {})
+            self.module_bindings_by_file[path] = dict(s.module_bindings or {})
 
             for cls in s.classes:
                 if cls.id:
@@ -321,10 +323,11 @@ class RepoSymbolTable:
         caller_file = self._norm(caller.file_path)
         call_clean = raw_call.strip()
 
-        # 1. Check self. / this. method calls
+        # 1. Check self. / this. method calls (including self.<attr>.<method>)
         if call_clean.startswith("self.") or call_clean.startswith("this."):
-            method_name = call_clean.split(".", 1)[1]
-            if caller.class_name:
+            attr_chain = call_clean.split(".", 1)[1]
+            if caller.class_name and "." not in attr_chain:
+                method_name = attr_chain
                 m = self.methods_by_class.get((caller_file, caller.class_name), {}).get(method_name)
                 if m:
                     return m
@@ -338,7 +341,54 @@ class RepoSymbolTable:
                             ).get(method_name)
                             if base_m:
                                 return base_m
+                return None
+            if caller.class_name and "." in attr_chain:
+                attr_name, method_name = attr_chain.rsplit(".", 1)
+                init_method = self.methods_by_class.get((caller_file, caller.class_name), {}).get("__init__")
+                if init_method:
+                    for param in init_method.parameters:
+                        if ":" not in param:
+                            continue
+                        param_name, param_type = (p.strip() for p in param.split(":", 1))
+                        param_type = param_type.split("=", 1)[0].strip()
+                        if param_name == attr_name:
+                            target_cls = self.resolve_class(caller_file, param_type)
+                            if target_cls:
+                                m = self.methods_by_class.get(
+                                    (self._norm(target_cls.file_path), target_cls.name), {}
+                                ).get(method_name)
+                                if m:
+                                    return m
+                    # Fall back to types used in __init__ if no direct annotation matched
+                    for used_name in init_method.uses + init_method.instantiations:
+                        used_cls = self.resolve_class(caller_file, used_name)
+                        if used_cls:
+                            m = self.methods_by_class.get(
+                                (self._norm(used_cls.file_path), used_cls.name), {}
+                            ).get(method_name)
+                            if m:
+                                return m
+                return None
             return None
+
+        # 1b. Celery task dispatch: task_fn.delay(...) / task_fn.apply_async(...)
+        if "." in call_clean:
+            dispatch_parts = call_clean.split(".")
+            if len(dispatch_parts) >= 2 and dispatch_parts[-1] in {"delay", "apply_async"}:
+                task_name = dispatch_parts[-2]
+                task_fn = self.top_level_funcs_by_file.get(caller_file, {}).get(task_name)
+                if task_fn:
+                    return task_fn
+                if task_name in self.imported_symbols.get(caller_file, {}):
+                    target_id = self.imported_symbols[caller_file][task_name]
+                    if target_id in self.funcs_by_id:
+                        return self.funcs_by_id[target_id]
+                for imp_file in self.resolved_file_imports.get(caller_file, set()):
+                    if task_name in self.top_level_funcs_by_file.get(imp_file, {}):
+                        return self.top_level_funcs_by_file[imp_file][task_name]
+                repo_matches = self.funcs_by_name.get(task_name, [])
+                if len(repo_matches) == 1:
+                    return repo_matches[0]
 
         # 2. Check if callee is an instantiation of a known Class (e.g. Calculator())
         if self.resolve_class(caller_file, call_clean):
@@ -400,6 +450,19 @@ class RepoSymbolTable:
                 m = self.methods_by_class.get((self._norm(cls.file_path), cls.name), {}).get(method)
                 if m:
                     return m
+
+            # File-scoped module-level singleton receiver (e.g. `_builder = GraphBuilder()`).
+            if len(parts) == 2:
+                receiver_type = self.module_bindings_by_file.get(caller_file, {}).get(parts[0])
+                if receiver_type:
+                    bound_cls = self.resolve_class(caller_file, receiver_type)
+                    if bound_cls:
+                        m = self.methods_by_class.get(
+                            (self._norm(bound_cls.file_path), bound_cls.name), {}
+                        ).get(method)
+                        if m:
+                            return m
+                    return None
 
             # Receiver instance from uses / instantiations
             for used_name in caller.uses + caller.instantiations:
