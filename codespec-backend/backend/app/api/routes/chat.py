@@ -45,13 +45,31 @@ _DUPLICATE_REPORT_HEADING_RE = re.compile(
     r"EXACT\s+PATH\s+COUNTS|"
     r"HOP\s+1\b|"
     r"HOP\s+2\b|"
-    r"HOP\s+3\+\b"
+    r"HOP\s+3\+(?![0-9A-Za-z_])|"
+    r"(?:VERIFIED\s+)?CALLS\s+PATHS\b|"
+    r"DISCONNECTED\s+COMPONENT\s+COUNTS\b"
     r")",
     re.IGNORECASE,
 )
 _EXPLANATION_HEADING_RE = re.compile(
     r"^\s*(?:#{1,6}\s*)?\*{0,2}\s*EXECUTION\s+FLOW(?:\s+EXPLANATION)?\b",
     re.IGNORECASE,
+)
+_DUPLICATE_REPORT_LINE_RE = re.compile(
+    r"^(?:[-*•]\s*|\d+[.)]\s*)?[*_`]*\s*(?:"
+    r"(?:Hop\s+(?:1|2|3\+)|Total)\s*:\s*\d+\b|"
+    r"None\s+found\s+in\s+retrieved\s+evidence\.?|"
+    r"Exact\s+retrieved\s+CALLS\s+path\s+counts\b|"
+    r"Disconnected\s+component\s+counts\s*:|"
+    r"Separately\s+verified\b|"
+    r"\[?Graph\s+evidence\s+truncated\b|"
+    r"Evidence\s+was\s+truncated\b"
+    r")",
+    re.IGNORECASE,
+)
+_PATH_TOKEN = r"[A-Za-z0-9_./\\:-]+::[A-Za-z0-9_.:-]+"
+_PATH_LISTING_LINE_RE = re.compile(
+    rf"^(?:[-*•]\s*|\d+[.)]\s*)?`?\s*{_PATH_TOKEN}(?:\s*->\s*{_PATH_TOKEN})+\s*`?\.?$",
 )
 
 
@@ -61,24 +79,26 @@ def _strip_duplicate_execution_flow_sections(text: str) -> str:
     kept: list[str] = []
     skipping = False
     for line in lines:
+        stripped = line.strip()
         if _DUPLICATE_REPORT_HEADING_RE.match(line):
             skipping = True
             continue
+        if _EXPLANATION_HEADING_RE.match(line):
+            skipping = False
+            continue
         if skipping:
-            if _EXPLANATION_HEADING_RE.match(line):
-                skipping = False
-                continue
-            stripped = line.strip()
             if (
                 not stripped
-                or stripped.startswith(("-", "*"))
-                or "->" in stripped
-                or stripped == "None found in retrieved evidence"
-                or stripped.startswith("Exact retrieved CALLS path counts")
+                or _DUPLICATE_REPORT_LINE_RE.match(stripped)
+                or _PATH_LISTING_LINE_RE.match(stripped)
+                or (
+                    stripped.startswith(("-", "*", "•"))
+                    and "->" in stripped
+                )
             ):
                 continue
             skipping = False
-        if "Exact retrieved CALLS path counts" in line:
+        if _DUPLICATE_REPORT_LINE_RE.match(stripped) or _PATH_LISTING_LINE_RE.match(stripped):
             continue
         kept.append(line)
     return "\n".join(kept).strip()
@@ -169,13 +189,15 @@ async def ask(
                 f"{built_context.text}\n\n"
                 "Instruction: The exact CALLS path counts and full hop-grouped path listing "
                 "are already rendered deterministically by the backend. Do NOT repeat the "
-                "path list, hop headings, or counts. Provide only a concise narrative "
-                "execution-flow explanation grounded strictly in the retrieved CALLS paths "
-                "and source snippets. Never reverse caller/callee direction, never infer "
-                "sequential execution order from unordered paths, distinguish direct (hop 1) "
-                "from second-level (hop 2) calls, preserve exact file paths and function names, "
-                "do not invent missing stages, and avoid unsupported descriptions of internal "
-                f"function behavior.{truncation_note}"
+                "path list, hop headings, counts, or information already present in the "
+                "deterministic report. Provide only a concise execution-flow explanation "
+                "of approximately 100–150 words using at most 5 concise bullet points, "
+                "grounded strictly in the retrieved CALLS paths and source snippets. "
+                "Never reverse caller/callee direction, never infer sequential execution "
+                "order from unordered paths, distinguish direct (hop 1) from second-level "
+                "(hop 2) calls, preserve exact file paths and function names, do not invent "
+                "missing stages, and avoid unsupported descriptions of internal function "
+                f"behavior.{truncation_note}"
             )
         try:
             generation = await ollama.generate_result(
@@ -198,6 +220,22 @@ async def ask(
                         body.question,
                         retrieval.graph_evidence,
                         truncated=graph_evidence_truncated,
+                    )
+                if generation.complete is False:
+                    reason_label = generation.completion_reason or "incomplete"
+                    count_suffix = (
+                        f", eval_count={generation.eval_count}"
+                        if generation.eval_count is not None
+                        else ""
+                    )
+                    truncation_banner = (
+                        f"_Note: The generated explanation was truncated before completion "
+                        f"(reason: {reason_label}{count_suffix})._"
+                    )
+                    explanation = (
+                        f"{explanation}\n\n{truncation_banner}"
+                        if explanation
+                        else truncation_banner
                     )
                 answer = (
                     f"{execution_flow_report}\n\n"

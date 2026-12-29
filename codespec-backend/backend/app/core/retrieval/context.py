@@ -945,6 +945,18 @@ _NO_HOP3_CLAIM_RE = re.compile(
     r"|\b(?:deeper|hop[\s-]*3\+?)\b[^.\n]{0,40}\b(?:not\s+found|none\s+found|not\s+present|do(?:es)?\s+not\s+exist|absent)\b",
     re.IGNORECASE,
 )
+_AFFIRMATIVE_HOP2_CLAIM_RE = re.compile(
+    r"\b(?:at\s+hop[\s-]*2|hop[\s-]*2\s+calls?|second[- ]level\s+calls?)\b",
+    re.IGNORECASE,
+)
+_AFFIRMATIVE_HOP3_CLAIM_RE = re.compile(
+    r"\b(?:at\s+hop[\s-]*3\+?|(?:deeper|hop[\s-]*3\+?)\s+calls?)\b",
+    re.IGNORECASE,
+)
+_ABSENCE_OR_NEGATION_RE = re.compile(
+    r"\b(?:no|none|not\s+found|not\s+present|not\s+verified|not\s+retrieved|absent|unavailable|missing|without|do(?:es)?\s+not\s+exist|do(?:es)?\s+not\s+have)\b",
+    re.IGNORECASE,
+)
 
 
 def validate_execution_flow_explanation(
@@ -1054,6 +1066,20 @@ def validate_execution_flow_explanation(
         violations.append("contradicts_hop2_count")
     if hop3_plus_count > 0 and _NO_HOP3_CLAIM_RE.search(explanation):
         violations.append("contradicts_hop3_plus_count")
+    if hop2_count == 0:
+        for line in explanation.splitlines():
+            if _AFFIRMATIVE_HOP2_CLAIM_RE.search(line) and not (
+                _NO_HOP2_CLAIM_RE.search(line) or _ABSENCE_OR_NEGATION_RE.search(line)
+            ):
+                violations.append("unsupported_hop2_claim")
+                break
+    if hop3_plus_count == 0:
+        for line in explanation.splitlines():
+            if _AFFIRMATIVE_HOP3_CLAIM_RE.search(line) and not (
+                _NO_HOP3_CLAIM_RE.search(line) or _ABSENCE_OR_NEGATION_RE.search(line)
+            ):
+                violations.append("unsupported_hop3_plus_claim")
+                break
 
     # 5. Unsupported temporal / execution-order / parallel-timing claims
     for line in explanation.splitlines():

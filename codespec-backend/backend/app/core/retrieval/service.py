@@ -19,6 +19,9 @@ from app.core.retrieval.filtering import (
     filter_readme_hits,
     is_call_chain_query,
     is_excluded_for_execution_scope,
+    is_frontend_only_query,
+    is_frontend_path,
+    is_frontend_query,
     is_graph_construction_query,
     is_indexing_ingestion_path,
     is_indexing_ingestion_query,
@@ -109,10 +112,12 @@ class HybridRetrievalService:
 
         # 2. Execute Hybrid Retrieval Pipeline
         try:
+            frontend_query = is_frontend_query(query)
+            frontend_only = is_frontend_only_query(query)
             query_vector = self.embedding_provider.embed_texts([query])[0]
             semantic_fetch_limit = (
                 min(max(top_k * 8, 50), 200)
-                if should_filter_non_production(query)
+                if (should_filter_non_production(query) or frontend_query)
                 else top_k
             )
             semantic_hits = self.vector_store.search(
@@ -125,7 +130,24 @@ class HybridRetrievalService:
                 hit.point_id: rank for rank, hit in enumerate(semantic_hits, start=1)
             }
             filtered_semantic_hits = filter_readme_hits(semantic_hits, query)
-            semantic_hits = filtered_semantic_hits[:top_k]
+            if frontend_only:
+                frontend_sem_hits = [
+                    hit
+                    for hit in filtered_semantic_hits
+                    if is_frontend_path(hit.payload.get("file_path"))
+                ]
+                other_sem_hits = [
+                    hit
+                    for hit in filtered_semantic_hits
+                    if not is_frontend_path(hit.payload.get("file_path"))
+                ]
+                semantic_hits = (
+                    (frontend_sem_hits + other_sem_hits)[:top_k]
+                    if frontend_sem_hits
+                    else filtered_semantic_hits[:top_k]
+                )
+            else:
+                semantic_hits = filtered_semantic_hits[:top_k]
 
             query_symbols = extract_query_symbols(query)
             exact_hits: list[VectorHit] = []
@@ -325,6 +347,10 @@ class HybridRetrievalService:
                 seed_ids = list(
                     dict.fromkeys([*exact_seed_ids, *semantic_seed_ids, *graph_name_seed_ids])
                 )
+                if frontend_only:
+                    fe_seeds = [eid for eid in seed_ids if is_frontend_path(eid)]
+                    if fe_seeds:
+                        seed_ids = fe_seeds
 
             if graph_depth > 0 and call_chain_mode:
                 if execution_scope == "semantic_indexing" and not allow_incoming_calls:
@@ -366,6 +392,14 @@ class HybridRetrievalService:
                     evidence for evidence in graph_evidence if _matches_seed(evidence)
                 ]
             graph_evidence = filter_graph_evidence(graph_evidence, query)
+            if frontend_only and not explicit_symbols:
+                fe_graph = [
+                    ev
+                    for ev in graph_evidence
+                    if is_frontend_path(ev.file_path or ev.entity_id)
+                ]
+                if fe_graph:
+                    graph_evidence = fe_graph
             base_graph_limit = max(top_k * 2, 10)
             if call_chain_mode:
                 max_graph_evidence = min(
@@ -510,6 +544,17 @@ class HybridRetrievalService:
                 return (
                     tier,
                     depth_order,
+                    -self._rrf_score(item),
+                    item["payload"].get("file_path", ""),
+                    item["payload"].get("start_line", 0),
+                    item["point_id"],
+                )
+            if frontend_only:
+                is_fe = is_frontend_path(item["payload"].get("file_path"))
+                is_doc = is_readme_path(item["payload"].get("file_path"))
+                fe_tier = 0 if is_fe else (2 if is_doc else 1)
+                return (
+                    fe_tier,
                     -self._rrf_score(item),
                     item["payload"].get("file_path", ""),
                     item["payload"].get("start_line", 0),

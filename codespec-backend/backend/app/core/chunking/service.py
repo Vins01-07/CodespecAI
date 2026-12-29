@@ -147,6 +147,39 @@ class CodeChunker:
             )
         return chunks
 
+    _STATIC_FILE_TYPES: dict[str, tuple[str, str]] = {
+        ".css": ("css", "stylesheet"),
+        ".json": ("json", "config"),
+        ".html": ("html", "markup"),
+    }
+
+    def chunk_static_file(
+        self, repo_url: str, repository_root: Path, relative_path: str
+    ) -> list[CodeChunk]:
+        """Chunk safe non-AST frontend/config files (.css, .json, .html) with line accuracy."""
+        file_path, text = self._read_repository_file(repository_root, relative_path)
+        if not text.strip():
+            return []
+        suffix = Path(file_path).suffix.lower()
+        language, entity_type = self._STATIC_FILE_TYPES.get(suffix, ("text", "file"))
+        repository_key = repository_id(repo_url)
+        file_revision = self._sha256(text)
+        lines = text.splitlines(keepends=True)
+        if text and not lines:
+            lines = [text]
+        return self._chunks_for_text(
+            repository_key,
+            file_path,
+            file_path,
+            Path(file_path).name,
+            entity_type,
+            language,
+            text,
+            1,
+            len(lines),
+            file_revision,
+        )
+
     def _read_repository_file(self, root: Path, relative_path: str) -> tuple[str, str]:
         root_path = root.resolve()
         normalized = PurePosixPath(relative_path.replace("\\", "/"))

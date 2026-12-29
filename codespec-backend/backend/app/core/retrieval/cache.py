@@ -18,7 +18,7 @@ logger = logging.getLogger(__name__)
 class RedisContextCache:
     """Caches assembled hybrid retrieval responses in Redis with SHA-256 hashed keys."""
 
-    KEY_VERSION = "v9"
+    KEY_VERSION = "v10"
 
     def __init__(
         self,

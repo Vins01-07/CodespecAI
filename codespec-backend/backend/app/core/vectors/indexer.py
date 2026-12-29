@@ -7,6 +7,20 @@ from app.core.embeddings.service import EmbeddingProvider
 from app.core.vectors.store import QdrantVectorStore
 
 
+def format_chunk_for_embedding(chunk: CodeChunk) -> str:
+    """Build embedding text with file path, language, and symbol context.
+
+    Preserves ``chunk.text``, ``content_hash``, and line numbers unchanged.
+    """
+    parts = [f"File: {chunk.file_path}"]
+    if chunk.language:
+        parts.append(f"Language: {chunk.language}")
+    if chunk.entity_name and chunk.entity_type and chunk.entity_type != "file":
+        parts.append(f"{chunk.entity_type.capitalize()}: {chunk.entity_name}")
+    header = " | ".join(parts)
+    return f"{header}\n{chunk.text}"
+
+
 class SemanticIndexer:
     def __init__(
         self,
@@ -38,7 +52,11 @@ class SemanticIndexer:
         vectors: list[list[float]] = []
         for batch_start in range(0, len(chunks), self.batch_size):
             batch = chunks[batch_start : batch_start + self.batch_size]
-            vectors.extend(self.embedding_provider.embed_texts([chunk.text for chunk in batch]))
+            vectors.extend(
+                self.embedding_provider.embed_texts(
+                    [format_chunk_for_embedding(chunk) for chunk in batch]
+                )
+            )
 
         if chunks:
             self.vector_store.upsert(chunks, vectors)

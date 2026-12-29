@@ -36,6 +36,7 @@ class OllamaGenerationResult:
     complete: bool | None
     completion_reason: str | None = None
     eval_count: int | None = None
+    prompt_eval_count: int | None = None
 
 
 class OllamaIncompleteGeneration(OllamaError):
@@ -178,6 +179,14 @@ class OllamaChatProvider:
             and eval_count_value >= 0
             else None
         )
+        prompt_eval_count_value = data.get("prompt_eval_count")
+        prompt_eval_count = (
+            prompt_eval_count_value
+            if isinstance(prompt_eval_count_value, int)
+            and not isinstance(prompt_eval_count_value, bool)
+            and prompt_eval_count_value >= 0
+            else None
+        )
         done_value = data.get("done")
         token_limit_reasons = {
             "length",
@@ -196,9 +205,21 @@ class OllamaChatProvider:
         else:
             complete = None
         reason = done_reason or ("incomplete" if done_value is False else None)
+        if complete is False:
+            logger.warning(
+                "Ollama generation incomplete (model=%s, reason=%s, prompt_eval_count=%s, "
+                "eval_count=%s, num_ctx=%d, num_predict=%d)",
+                self.model,
+                reason,
+                prompt_eval_count,
+                eval_count,
+                self.num_ctx,
+                self.num_predict,
+            )
         return OllamaGenerationResult(
             answer=content.strip(),
             complete=complete,
             completion_reason=reason,
             eval_count=eval_count,
+            prompt_eval_count=prompt_eval_count,
         )

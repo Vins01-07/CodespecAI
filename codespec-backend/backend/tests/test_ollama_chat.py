@@ -77,7 +77,8 @@ def test_ollama_token_limit_is_reported_as_incomplete():
                 "message": {"role": "assistant", "content": "Partial answer"},
                 "done": True,
                 "done_reason": "length",
-                "eval_count": 2048,
+                "prompt_eval_count": 3410,
+                "eval_count": 686,
             },
         )
     )
@@ -86,9 +87,35 @@ def test_ollama_token_limit_is_reported_as_incomplete():
     assert result.answer == "Partial answer"
     assert result.complete is False
     assert result.completion_reason == "length"
-    assert result.eval_count == 2048
+    assert result.prompt_eval_count == 3410
+    assert result.eval_count == 686
     with pytest.raises(OllamaIncompleteGeneration):
         asyncio.run(provider.generate("system", "user"))
+
+
+@pytest.mark.parametrize(
+    "payload_meta,expected_reason",
+    [
+        ({"done": False}, "incomplete"),
+        ({"done": True, "done_reason": "max_tokens"}, "max_tokens"),
+    ],
+)
+def test_ollama_detects_other_incomplete_reasons(payload_meta, expected_reason):
+    provider = make_provider(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "message": {"role": "assistant", "content": "Partial"},
+                "prompt_eval_count": True,
+                **payload_meta,
+            },
+        )
+    )
+
+    result = asyncio.run(provider.generate_result("system", "user"))
+    assert result.complete is False
+    assert result.completion_reason == expected_reason
+    assert result.prompt_eval_count is None
 
 
 @pytest.mark.parametrize(

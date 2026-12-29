@@ -509,6 +509,68 @@ def filter_readme_evidence(
     )
 
 
+_FRONTEND_QUERY_RE = re.compile(
+    r"\b(?:front[\s_-]*end|react|jsx|tsx|components?|hooks?|contexts?|"
+    r"pages?|ui|vite|tailwind|css|stylesheet|html|package\.json|spa|"
+    r"client[\s_-]*side|navbar|sidebar|dashboard\s+page|browser\s+ui)\b",
+    re.I,
+)
+
+_BACKEND_QUERY_RE = re.compile(
+    r"\b(?:back[\s_-]*end|python|fastapi|flask|django|endpoint|api\s+route|"
+    r"router|database|sql|neo4j|qdrant|redis|celery|onnx|server[\s_-]*side)\b",
+    re.I,
+)
+
+_FRONTEND_DIR_SEGMENTS = frozenset(
+    {"frontend", "client", "web", "ui", "components", "pages", "hooks"}
+)
+
+_FRONTEND_SOURCE_EXTENSIONS = (".jsx", ".tsx", ".js", ".ts", ".css", ".html")
+
+_FRONTEND_CONFIG_NAMES = frozenset(
+    {
+        "package.json",
+        "tsconfig.json",
+        "vite.config.js",
+        "vite.config.ts",
+        "eslint.config.js",
+        "tailwind.config.js",
+        "tailwind.config.ts",
+    }
+)
+
+
+def is_frontend_query(query: str) -> bool:
+    """Return True when a query mentions frontend UI, React, components, or web assets."""
+    return bool(_FRONTEND_QUERY_RE.search(query))
+
+
+def is_frontend_only_query(query: str) -> bool:
+    """Return True when a query targets frontend code without explicitly asking about backend."""
+    return is_frontend_query(query) and not bool(_BACKEND_QUERY_RE.search(query))
+
+
+def is_frontend_path(path: str | None) -> bool:
+    """Recognize frontend source, component, style, markup, and config paths."""
+    if not path:
+        return False
+    normalized = str(path).replace("\\", "/").split("::", 1)[0].strip().lstrip("./")
+    if not normalized or is_readme_path(normalized):
+        return False
+    parts = [part.casefold() for part in normalized.split("/") if part]
+    if not parts:
+        return False
+    basename = parts[-1]
+    if basename.endswith(_NON_PRODUCTION_EXTENSIONS):
+        return False
+    if basename in _FRONTEND_CONFIG_NAMES:
+        return True
+    if any(segment in _FRONTEND_DIR_SEGMENTS for segment in parts[:-1]):
+        return True
+    return basename.endswith(_FRONTEND_SOURCE_EXTENSIONS)
+
+
 def filter_readme_hits(hits: Iterable[Any], query: str) -> list[Any]:
     """Filter vector hits using their file_path payload while preserving order."""
     exclude_readme = readme_exclusion_requested(query)

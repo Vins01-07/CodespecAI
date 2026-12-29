@@ -13,7 +13,11 @@ from app.core.embeddings.service import TransientEmbeddingError
 from app.core.repository_identity import repository_id
 from app.core.vectors.indexer import SemanticIndexer
 from app.core.vectors.store import QdrantVectorStore
-from app.core.ingestion.filters import should_ignore
+from app.core.ingestion.filters import (
+    STATIC_TEXT_EXTENSIONS,
+    is_indexable_static_file,
+    should_ignore,
+)
 from app.core.ingestion.scanner import RepoScanner
 from app.core.parser.registry import ParserRegistry
 
@@ -97,8 +101,11 @@ class RepositoryIndexingService:
                         }
                     )
                     continue
-                if path.suffix.lower() == ".md":
+                suffix = path.suffix.lower()
+                if suffix == ".md":
                     chunks = self.chunker.chunk_markdown_file(repo_url, root, relative_path)
+                elif suffix in STATIC_TEXT_EXTENSIONS:
+                    chunks = self.chunker.chunk_static_file(repo_url, root, relative_path)
                 else:
                     summary = self.parser_registry.parse_file(path, base_dir=root)
                     if summary is None:
@@ -197,7 +204,14 @@ class RepositoryIndexingService:
             for path in root.rglob("*")
             if path.is_file() and path.suffix.lower() == ".md" and not should_ignore(path)
         ]
-        unique_paths = {path.resolve() for path in source_paths + markdown_paths}
+        static_paths = [
+            path
+            for path in root.rglob("*")
+            if path.is_file() and is_indexable_static_file(path)
+        ]
+        unique_paths = {
+            path.resolve() for path in source_paths + markdown_paths + static_paths
+        }
         safe_paths = [
             path for path in unique_paths if path.is_relative_to(root)
         ]

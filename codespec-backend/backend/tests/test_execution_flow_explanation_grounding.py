@@ -62,7 +62,11 @@ def _calls_ev(entity_ids: list[str], direction: str = "outgoing", rank: int = 1)
     )
 
 
-def _post_chat(retrieval: HybridRetrievalResponse, question: str) -> tuple[dict, dict]:
+def _post_chat(
+    retrieval: HybridRetrievalResponse,
+    question: str,
+    llm_answer: str = "Grounded narrative explanation.",
+) -> tuple[dict, dict]:
     captured: dict = {}
 
     class _FakeRetrieval:
@@ -74,7 +78,7 @@ def _post_chat(retrieval: HybridRetrievalResponse, question: str) -> tuple[dict,
             captured["system_prompt"] = system_prompt
             captured["user_prompt"] = user_prompt
             return OllamaGenerationResult(
-                answer="Grounded narrative explanation.",
+                answer=llm_answer,
                 complete=True,
                 completion_reason="stop",
                 eval_count=20,
@@ -227,6 +231,220 @@ def test_exact_source_paths_and_symbols_preserved_in_report_and_sources():
     assert task_path in source_paths
     assert indexer_path in source_paths
     assert captured["system_prompt"] == EXECUTION_FLOW_EXPLANATION_SYSTEM_PROMPT
+    assert "100–150 words" in captured["system_prompt"]
+    assert "at most 5 concise bullet points" in captured["system_prompt"]
+    assert "100–150 words" in captured["user_prompt"]
+    assert "at most 5 concise bullet points" in captured["user_prompt"]
+    assert "already present in the deterministic report" in captured["user_prompt"]
+
+
+def test_strip_duplicate_execution_flow_sections_without_explanation_heading():
+    from app.api.routes.chat import _strip_duplicate_execution_flow_sections
+
+    raw = (
+        "**EXACT PATH COUNTS**\n"
+        "Hop 1: 1\n"
+        "Hop 2: 1\n"
+        "Hop 3+: 0\n"
+        "Total: 2\n\n"
+        "### HOP 1 — DIRECT CALLS\n"
+        "1. app/api/routes/repos.py::index_repository -> app/workers/tasks.py::index_repository_task\n\n"
+        "### HOP 2 — SECOND-LEVEL CALLS\n"
+        "- `app/api/routes/repos.py::index_repository -> app/workers/tasks.py::index_repository_task -> app/core/indexing/service.py::index_repository`\n\n"
+        "### HOP 3+ — DEEPER CALLS\n"
+        "`None found in retrieved evidence.`\n\n"
+        "- `app/api/routes/repos.py::index_repository` directly calls `app/workers/tasks.py::index_repository_task` (hop 1).\n"
+        "- At hop 2, `app/workers/tasks.py::index_repository_task` calls `app/core/indexing/service.py::index_repository`."
+    )
+
+    cleaned = _strip_duplicate_execution_flow_sections(raw)
+
+    assert "EXACT PATH COUNTS" not in cleaned
+    assert "HOP 1" not in cleaned
+    assert "HOP 2" not in cleaned
+    assert "HOP 3+" not in cleaned
+    assert "Hop 1: 1" not in cleaned
+    assert "Total: 2" not in cleaned
+    assert "None found in retrieved evidence" not in cleaned
+    assert "app/api/routes/repos.py::index_repository ->" not in cleaned
+    assert "directly calls `app/workers/tasks.py::index_repository_task` (hop 1)." in cleaned
+    assert "At hop 2, `app/workers/tasks.py::index_repository_task` calls" in cleaned
+
+
+def test_strip_duplicate_execution_flow_sections_preserves_prose_with_arrow_and_removes_stray_paths():
+    from app.api.routes.chat import _strip_duplicate_execution_flow_sections
+
+    raw = (
+        "Exact retrieved CALLS path counts: Hop 1: 1, Hop 2: 0, Total: 1\n"
+        "a.py::entry -> b.py::step1\n"
+        "- The verified flow (`a.py::entry -> b.py::step1`) shows `a.py::entry` calling `b.py::step1` directly.\n"
+        "- This prose bullet explains responsibility without repeating the hop listing."
+    )
+
+    cleaned = _strip_duplicate_execution_flow_sections(raw)
+
+    assert "Exact retrieved CALLS path counts" not in cleaned
+    assert "\na.py::entry -> b.py::step1\n" not in f"\n{cleaned}\n"
+    assert "The verified flow (`a.py::entry -> b.py::step1`) shows" in cleaned
+    assert "This prose bullet explains responsibility" in cleaned
+
+
+def test_chat_ask_strips_duplicate_sections_even_without_explanation_heading():
+    api_path = "codespec-backend/backend/app/api/routes/repos.py"
+    task_path = "codespec-backend/backend/app/workers/tasks.py"
+    api_id = f"{api_path}::index_repository"
+    task_id = f"{task_path}::index_repository_task"
+
+    retrieval = HybridRetrievalResponse(
+        repository_id=repository_id(REPO_URL),
+        query_id="q-dup",
+        items=[_item(api_path, "index_repository")],
+        graph_evidence=[_calls_ev([api_id, task_id], direction="outgoing", rank=1)],
+        truncated=False,
+    )
+    echoed_without_heading = (
+        "**EXACT PATH COUNTS**\n"
+        "1. Hop 1: 1\n"
+        "2. Hop 2: 0\n"
+        "3. Hop 3+: 0\n"
+        "4. Total: 1\n\n"
+        "**HOP 1 — DIRECT CALLS**\n"
+        f"- {api_id} -> {task_id}\n\n"
+        "**HOP 2 — SECOND-LEVEL CALLS**\n"
+        "None found in retrieved evidence\n\n"
+        f"- `{api_id}` directly calls `{task_id}` (hop 1)."
+    )
+
+    body, _ = _post_chat(
+        retrieval,
+        "Trace the execution flow of index_repository",
+        llm_answer=echoed_without_heading,
+    )
+
+    answer = body["answer"]
+    report_part, sep, explanation_part = answer.partition("**EXECUTION FLOW EXPLANATION**")
+    assert sep == "**EXECUTION FLOW EXPLANATION**"
+    assert report_part.count("**EXACT PATH COUNTS**") == 1
+    assert report_part.count("**HOP 1 — DIRECT CALLS**") == 1
+    assert "**EXACT PATH COUNTS**" not in explanation_part
+    assert "**HOP 1 — DIRECT CALLS**" not in explanation_part
+    assert "**HOP 2 — SECOND-LEVEL CALLS**" not in explanation_part
+    assert f"{api_id} -> {task_id}" not in explanation_part
+    assert f"- `{api_id}` directly calls `{task_id}` (hop 1)." in explanation_part
+
+
+def test_chat_ask_warns_explicitly_when_ollama_generation_is_incomplete():
+    api_path = "codespec-backend/backend/app/api/routes/repos.py"
+    task_path = "codespec-backend/backend/app/workers/tasks.py"
+    api_id = f"{api_path}::index_repository"
+    task_id = f"{task_path}::index_repository_task"
+
+    retrieval = HybridRetrievalResponse(
+        repository_id=repository_id(REPO_URL),
+        query_id="q-incomplete",
+        items=[_item(api_path, "index_repository")],
+        graph_evidence=[_calls_ev([api_id, task_id], direction="outgoing", rank=1)],
+        truncated=False,
+    )
+
+    class _FakeRetrieval:
+        def search(self, *args, **kwargs):
+            return retrieval
+
+    class _IncompleteOllama:
+        async def generate_result(self, system_prompt, user_prompt):
+            return OllamaGenerationResult(
+                answer=f"- `{api_id}` directly calls `{task_id}` (hop 1).",
+                complete=False,
+                completion_reason="length",
+                eval_count=686,
+                prompt_eval_count=3410,
+            )
+
+    test_app = FastAPI()
+    test_app.include_router(chat_router, prefix="/api/v1")
+    test_app.dependency_overrides[get_hybrid_retrieval_service] = lambda: _FakeRetrieval()
+    test_app.dependency_overrides[get_ollama_provider] = lambda: _IncompleteOllama()
+    try:
+        with TestClient(test_app) as client:
+            resp = client.post(
+                "/api/v1/chat/ask",
+                json={
+                    "repository_url": REPO_URL,
+                    "question": "Trace the execution flow of index_repository",
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+    finally:
+        test_app.dependency_overrides.clear()
+
+    assert body["complete"] is False
+    assert body["completion_reason"] == "length"
+    assert body["eval_count"] == 686
+    assert "**EXACT PATH COUNTS**" in body["answer"]
+    assert "truncated before completion" in body["answer"]
+    assert "reason: length" in body["answer"]
+    assert "eval_count=686" in body["answer"]
+
+
+def test_validate_execution_flow_rejects_unsupported_deeper_hop_claims():
+    from app.core.retrieval.context import validate_execution_flow_explanation
+
+    api = "app/api/routes/repos.py::index_repository"
+    task = "app/workers/tasks.py::index_repository_task"
+    evidence = [_calls_ev([api, task], direction="outgoing", rank=1)]
+    items = [_item("app/api/routes/repos.py", "index_repository")]
+
+    bad_hop2 = f"- At hop 2, `{task}` delegates indexing to the worker pool."
+    ok2, v2 = validate_execution_flow_explanation(bad_hop2, evidence, items)
+    assert not ok2
+    assert "unsupported_hop2_claim" in v2
+
+    bad_hop3 = f"- Deeper calls at hop 3+ persist vectors directly."
+    ok3, v3 = validate_execution_flow_explanation(bad_hop3, evidence, items)
+    assert not ok3
+    assert "unsupported_hop3_plus_claim" in v3
+
+    honest_absence = (
+        f"- `{api}` directly calls `{task}` (hop 1).\n"
+        "- No hop 2 or hop 3+ calls are present in retrieved evidence."
+    )
+    ok_honest, v_honest = validate_execution_flow_explanation(honest_absence, evidence, items)
+    assert ok_honest, v_honest
+
+
+def test_validate_execution_flow_supports_source_grounded_tei_and_qdrant_details():
+    from app.core.retrieval.context import validate_execution_flow_explanation
+
+    indexer_path = "app/core/vectors/indexer.py"
+    tei_path = "app/core/embeddings/service.py"
+    store_path = "app/core/vectors/store.py"
+    index_file = f"{indexer_path}::SemanticIndexer::index_file"
+    embed_texts = f"{tei_path}::TEIEmbeddingProvider::embed_texts"
+    upsert = f"{store_path}::QdrantVectorStore::upsert"
+
+    evidence = [
+        _calls_ev([index_file, embed_texts], direction="outgoing", rank=1),
+        _calls_ev([index_file, upsert], direction="outgoing", rank=2),
+    ]
+    items = [
+        _item(indexer_path, "index_file", "def index_file(self, chunks): vectors = self.embed_texts(chunks); self.upsert(chunks, vectors)"),
+        _item(tei_path, "embed_texts", "def embed_texts(self, texts): return self._post_tei(texts)"),
+        _item(store_path, "upsert", "def upsert(self, chunks, vectors): return self.client.upsert(points=chunks)"),
+    ]
+
+    grounded = (
+        f"- `{index_file}` calls `{embed_texts}` to generate embeddings via TEI.\n"
+        f"- `{index_file}` calls `{upsert}` to persist vectors in Qdrant."
+    )
+    ok, violations = validate_execution_flow_explanation(grounded, evidence, items)
+    assert ok, violations
+
+    wrong_caller = f"- `{embed_texts}` calls `{upsert}` to persist vectors in Qdrant."
+    ok_bad, v_bad = validate_execution_flow_explanation(wrong_caller, evidence, items)
+    assert not ok_bad
+    assert any("unverified_edge" in v or "unverified_qdrant_caller" in v for v in v_bad)
 
 
 def test_hyphenated_execution_flow_queries_activate_call_chain_and_filtering():

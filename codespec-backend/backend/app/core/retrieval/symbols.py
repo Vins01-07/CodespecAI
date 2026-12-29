@@ -8,7 +8,7 @@ _BACKTICK_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_.]*)`")
 _CALL_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 _DOTTED_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b")
 _IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{1,})\b")
-_CAMEL_RE = re.compile(r"[a-z][A-Z]|[A-Z][a-z]+[A-Z]")
+_CAMEL_RE = re.compile(r"[a-z][A-Z]|[A-Z][a-z]+[A-Z]|[A-Z]{2,}[a-z]")
 
 _STOPWORDS = frozenset(
     {
@@ -204,19 +204,16 @@ def extract_query_symbols(query: str, max_symbols: int = 20) -> list[str]:
     for match in _CALL_RE.findall(query):
         add(match)
 
-    # 3. Dotted references: module.func -> func
+    # 3. Dotted references: module.func -> func (skip file names like App.jsx)
     for match in _DOTTED_RE.findall(query):
-        tail = match.rsplit(".", 1)[-1]
-        add(tail)
+        parts = match.split(".")
+        if len(parts) > 1 and parts[-1].lower() in _FILE_EXTENSIONS:
+            continue
+        add(parts[-1])
 
     # 4. snake_case and camelCase/PascalCase identifiers
     for token in _IDENT_RE.findall(query):
         if "_" in token or _CAMEL_RE.search(token):
-            add(token)
-
-    # 5. Any remaining non-stopword identifier tokens (>= 3 chars)
-    for token in _IDENT_RE.findall(query):
-        if len(token) >= 3:
             add(token)
 
     return ordered[:max_symbols]
