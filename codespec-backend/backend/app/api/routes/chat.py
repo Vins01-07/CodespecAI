@@ -17,14 +17,25 @@ from app.core.llm.ollama import (
     OllamaTimeout,
     OllamaUnavailable,
 )
-from app.core.llm.prompts import EXECUTION_FLOW_EXPLANATION_SYSTEM_PROMPT
+from app.core.llm.prompts import (
+    EXECUTION_FLOW_EXPLANATION_SYSTEM_PROMPT,
+    SEMANTIC_INDEXING_SYSTEM_PROMPT,
+)
 from app.core.retrieval.context import (
     build_rag_context_with_evidence,
+    format_concise_execution_flow_fallback,
     format_execution_flow_report,
+    format_semantic_indexing_execution_report,
     format_verified_execution_flow_explanation,
     validate_execution_flow_explanation,
 )
-from app.core.retrieval.filtering import _CALLERS_QUERY_RE, is_call_chain_query
+from app.core.retrieval.filtering import (
+    _CALLERS_QUERY_RE,
+    detect_execution_flow_scope,
+    filter_semantic_indexing_noise_evidence,
+    is_call_chain_query,
+    is_implementation_detail_query,
+)
 from app.core.retrieval.service import (
     CALL_CHAIN_MAX_GRAPH_EVIDENCE,
     HybridRetrievalService,
@@ -38,28 +49,49 @@ from app.models.chat import (
 )
 
 logger = logging.getLogger(__name__)
+_SEMANTIC_INDEXING_NO_PATH_RESPONSE = (
+    "**Evidence limitations**\n"
+    "- No sufficiently connected, verified execution path could be established "
+    "from the retrieved CALLS evidence."
+)
 router = APIRouter(prefix="/chat", tags=["chat"])
 
 _DUPLICATE_REPORT_HEADING_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*)?\*{0,2}\s*(?:"
+    r"^\s*(?:#{1,6}\s*)?\*{0,2}\s*(?:[AB]\.\s*)?(?:"
     r"EXACT\s+PATH\s+COUNTS|"
     r"HOP\s+1\b|"
     r"HOP\s+2\b|"
     r"HOP\s+3\+(?![0-9A-Za-z_])|"
     r"(?:VERIFIED\s+)?CALLS\s+PATHS\b|"
+    r"RELEVANT\s+CALLS\s+EVIDENCE\b|"
+    r"STAGE[- ]BY[- ]STAGE\s+CALLS\s+EVIDENCE\b|"
+    r"VERIFIED\s+EXECUTION\s+(?:SEQUENCE|FLOW)\b|"
+    r"PATH\s+CLASSIFICATION\b|"
+    r"CORE\s+EXECUTION\b|"
+    r"SUPPORTING\s+LIFECYCLE\b|"
+    r"SETUP\s*/\s*INITIALIZATION\b|"
+    r"CLEANUP\s*/\s*MAINTENANCE\b|"
+    r"STAGE\s+COVERAGE\b|"
     r"DISCONNECTED\s+COMPONENT\s+COUNTS\b"
     r")",
     re.IGNORECASE,
 )
 _EXPLANATION_HEADING_RE = re.compile(
-    r"^\s*(?:#{1,6}\s*)?\*{0,2}\s*EXECUTION\s+FLOW(?:\s+EXPLANATION)?\b",
+    r"^\s*(?:#{1,6}\s*)?\*{0,2}\s*(?:[CD]\.\s*)?(?:"
+    r"EXECUTION\s+FLOW(?:\s+EXPLANATION)?|"
+    r"OVERVIEW|"
+    r"IMPLEMENTATION\s+(?:DETAILS|EVIDENCE)|"
+    r"EVIDENCE\s+LIMITATIONS|"
+    r"UNAVAILABLE\s+EVIDENCE"
+    r")\b",
     re.IGNORECASE,
 )
 _DUPLICATE_REPORT_LINE_RE = re.compile(
     r"^(?:[-*•]\s*|\d+[.)]\s*)?[*_`]*\s*(?:"
-    r"(?:Hop\s+(?:1|2|3\+)|Total)\s*:\s*\d+\b|"
+    r"(?:Hop\s+(?:1|2|3\+)|Total|Core\s+execution|Supporting\s+lifecycle/observability|Setup/initialization|Cleanup/maintenance)\s*:\s*\d+\b|"
     r"None\s+found\s+in\s+retrieved\s+evidence\.?|"
     r"Exact\s+retrieved\s+CALLS\s+path\s+counts\b|"
+    r"Showing\s+\d+\s+(?:separate\s+)?representative\s+(?:sample\s+)?path|"
     r"Disconnected\s+component\s+counts\s*:|"
     r"Separately\s+verified\b|"
     r"\[?Graph\s+evidence\s+truncated\b|"
@@ -134,6 +166,14 @@ async def ask(
     is_forward_execution_flow = (
         is_call_chain_query(body.question) and not _CALLERS_QUERY_RE.search(body.question)
     )
+    execution_scope = detect_execution_flow_scope(body.question)
+    effective_graph_evidence = (
+        filter_semantic_indexing_noise_evidence(retrieval.graph_evidence, body.question)
+        if execution_scope == "semantic_indexing"
+        else retrieval.graph_evidence
+    )
+    if effective_graph_evidence is not retrieval.graph_evidence:
+        retrieval = retrieval.model_copy(update={"graph_evidence": effective_graph_evidence})
     built_context = build_rag_context_with_evidence(
         retrieval,
         body.question,
@@ -156,23 +196,40 @@ async def ask(
         or "[Snippet truncated" in built_context.text
         or "[Retrieved snippet truncated]" in built_context.text
     )
-    execution_flow_report = format_execution_flow_report(
-        body.question,
-        retrieval.graph_evidence,
-        truncated=graph_evidence_truncated,
+    use_semantic_impl_report = (
+        execution_scope == "semantic_indexing"
+        and is_implementation_detail_query(body.question)
     )
+    if use_semantic_impl_report:
+        execution_flow_report = format_semantic_indexing_execution_report(
+            body.question,
+            retrieval.graph_evidence,
+            built_context.items,
+            truncated=graph_evidence_truncated,
+            source_truncated=source_chunks_truncated,
+        )
+    else:
+        execution_flow_report = format_execution_flow_report(
+            body.question,
+            retrieval.graph_evidence,
+            truncated=graph_evidence_truncated,
+            include_classification=False,
+        )
     generation = None
-    if not built_context.items and not built_context.graph_evidence and not execution_flow_report:
+    if use_semantic_impl_report:
+        answer = execution_flow_report or _SEMANTIC_INDEXING_NO_PATH_RESPONSE
+    elif not built_context.items and not built_context.graph_evidence and not execution_flow_report:
         answer = (
             "Information is insufficient: no relevant source or graph evidence "
             "was available within the context limit for this repository and question."
         )
     else:
-        llm_system_prompt = (
-            EXECUTION_FLOW_EXPLANATION_SYSTEM_PROMPT
-            if execution_flow_report
-            else settings.OLLAMA_SYSTEM_PROMPT
-        )
+        if use_semantic_impl_report and execution_flow_report:
+            llm_system_prompt = SEMANTIC_INDEXING_SYSTEM_PROMPT
+        elif execution_flow_report:
+            llm_system_prompt = EXECUTION_FLOW_EXPLANATION_SYSTEM_PROMPT
+        else:
+            llm_system_prompt = settings.OLLAMA_SYSTEM_PROMPT
         llm_prompt = built_context.text
         if execution_flow_report:
             truncation_notes: list[str] = []
@@ -185,20 +242,51 @@ async def ask(
                     "Some source snippets were omitted or truncated, so do not describe unretrieved function bodies."
                 )
             truncation_note = (" " + " ".join(truncation_notes)) if truncation_notes else ""
-            llm_prompt = (
-                f"{built_context.text}\n\n"
-                "Instruction: The exact CALLS path counts and full hop-grouped path listing "
-                "are already rendered deterministically by the backend. Do NOT repeat the "
-                "path list, hop headings, counts, or information already present in the "
-                "deterministic report. Provide only a concise execution-flow explanation "
-                "of approximately 100–150 words using at most 5 concise bullet points, "
-                "grounded strictly in the retrieved CALLS paths and source snippets. "
-                "Never reverse caller/callee direction, never infer sequential execution "
-                "order from unordered paths, distinguish direct (hop 1) from second-level "
-                "(hop 2) calls, preserve exact file paths and function names, do not invent "
-                "missing stages, and avoid unsupported descriptions of internal function "
-                f"behavior.{truncation_note}"
-            )
+            if use_semantic_impl_report:
+                llm_prompt = (
+                    f"{built_context.text}\n\n"
+                    "Instruction: Produce ONLY a concise edge-first answer grounded strictly in the retrieved evidence.\n"
+                    "Use ASCII ` - ` or `: ` separators only (never em-dash characters).\n"
+                    "Use this exact structure:\n\n"
+                    "**Verified execution path**\n"
+                    "1. `caller` -> `callee` - connected outgoing CALLS edges only; stop at the first branch point.\n\n"
+                    "**Other verified outgoing calls (execution order not established)**\n"
+                    "- List each verified caller -> callee edge once as a separate bullet; do not imply order between edges from the same caller.\n"
+                    "- Keep task and orchestrator branches outside the numbered path unless each transition is verified. Do not imply `chunk_source_file` calls `index_file`.\n"
+                    "- Keep `index_file` -> `EmbeddingProvider::embed_texts` and `index_file` -> `QdrantVectorStore::upsert` as separate edges.\n\n"
+                    "**Implementation details**\n"
+                    "- One concise bullet per distinct retrieved Qdrant snippet (never repeat a function or `/embed` explanation).\n"
+                    "- Label a snippet as snippet-only when no retrieved CALLS edge targets it; a separate TEI edge does not verify protocol dispatch.\n\n"
+                    "**Evidence limitations**\n"
+                    "- Explicitly state when CALLS does not verify the protocol-to-concrete TEI transition, even if a separate concrete implementation edge is present.\n"
+                    "- Include only important missing or incomplete evidence (missing transitions, truncated snippets, or truncated graph evidence).\n"
+                    "- Omit this section if there are no meaningful limitations.\n\n"
+                    "Do NOT output A/B/C/D sections, `EXACT PATH COUNTS`, hop counts (`Hop 1`, `Hop 2`, `Hop 3+`), "
+                    "representative path samples, repeated explanations, or generic intro/outro paragraphs."
+                    f"{truncation_note}"
+                )
+            else:
+                llm_prompt = (
+                    f"{built_context.text}\n\n"
+                    "Instruction: The authoritative CALLS execution-flow report (exact path counts "
+                    "and hop-grouped caller -> callee paths) is already rendered deterministically "
+                    "once by the backend. Do NOT repeat the path list, hop headings, graph counts, "
+                    "or information already present in the deterministic report. "
+                    "Keep the explanation concise (approximately 100–150 words using at most 5 concise bullet points when summarizing execution flow) using only:\n"
+                    "1. **Overview**: brief summary grounded strictly in retrieved evidence.\n"
+                    "2. **Implementation details**: explain HOW the retrieved source snippets work "
+                    "(do not merely list symbol names — describe concrete behavior visible in each "
+                    "snippet such as provider selection, HTTP `/embed` request/response normalization, "
+                    "chunk metadata/IDs, batch embedding, `PointStruct`/payload construction, and "
+                    "collection setup/upsert). Clearly keep source snippets distinct from Neo4j CALLS "
+                    "relationships; a source snippet proves what code does, not a caller relationship.\n"
+                    "3. **Evidence limitations**: explicitly list any missing graph or source evidence "
+                    "(never use placeholders like 'unretrieved deeper logic').\n"
+                    "Never reverse caller/callee direction, never infer sequential execution order "
+                    "from unordered paths, preserve exact file paths and function names, do not invent "
+                    "missing stages or unretrieved function calls, and avoid unsupported descriptions "
+                    f"of internal function behavior.{truncation_note}"
+                )
         try:
             generation = await ollama.generate_result(
                 llm_system_prompt,
@@ -216,35 +304,46 @@ async def ask(
                         "Replacing ungrounded LLM execution-flow explanation (violations=%s)",
                         violations,
                     )
-                    explanation = format_verified_execution_flow_explanation(
-                        body.question,
-                        retrieval.graph_evidence,
-                        truncated=graph_evidence_truncated,
-                    )
-                if generation.complete is False:
-                    reason_label = generation.completion_reason or "incomplete"
-                    count_suffix = (
-                        f", eval_count={generation.eval_count}"
-                        if generation.eval_count is not None
-                        else ""
-                    )
-                    truncation_banner = (
-                        f"_Note: The generated explanation was truncated before completion "
-                        f"(reason: {reason_label}{count_suffix})._"
-                    )
-                    explanation = (
-                        f"{explanation}\n\n{truncation_banner}"
-                        if explanation
-                        else truncation_banner
-                    )
+                    if execution_scope == "semantic_indexing":
+                        explanation = format_concise_execution_flow_fallback(
+                            body.question,
+                            retrieval.graph_evidence,
+                            built_context.items,
+                            truncated=graph_evidence_truncated,
+                            source_truncated=source_chunks_truncated,
+                        )
+                    else:
+                        explanation = format_verified_execution_flow_explanation(
+                            body.question,
+                            retrieval.graph_evidence,
+                            truncated=graph_evidence_truncated,
+                        )
+            else:
+                answer = generation.answer
+                explanation = ""
+            if generation.complete is False and execution_flow_report:
+                reason_label = generation.completion_reason or "incomplete"
+                count_suffix = (
+                    f", eval_count={generation.eval_count}"
+                    if generation.eval_count is not None
+                    else ""
+                )
+                truncation_banner = (
+                    f"_Note: The generated explanation was truncated before completion "
+                    f"(reason: {reason_label}{count_suffix})._"
+                )
+                explanation = (
+                    f"{explanation}\n\n{truncation_banner}"
+                    if explanation
+                    else truncation_banner
+                )
+            if execution_flow_report:
                 answer = (
                     f"{execution_flow_report}\n\n"
                     f"**EXECUTION FLOW EXPLANATION**\n{explanation}"
                     if explanation
                     else execution_flow_report
                 )
-            else:
-                answer = generation.answer
         except OllamaModelUnavailable as exc:
             logger.exception("Configured Ollama model is unavailable")
             raise HTTPException(
@@ -271,13 +370,25 @@ async def ask(
         symbols: list[str],
         start_line: int | None,
         end_line: int | None,
+        *,
+        origin: str,
+        entity_id: str | None = None,
+        score: float | None = None,
+        rank: int | None = None,
     ) -> None:
         key = (file_path, start_line or 0, end_line or start_line or 0)
         existing = sources_by_location.get(key)
         if existing:
             merged_symbols = list(dict.fromkeys(existing.symbols + symbols))
+            merged_origins = list(dict.fromkeys([*existing.origins, origin]))
             sources_by_location[key] = existing.model_copy(
-                update={"symbols": merged_symbols}
+                update={
+                    "symbols": merged_symbols,
+                    "origins": merged_origins,
+                    "entity_id": existing.entity_id or entity_id,
+                    "score": existing.score if existing.score is not None else score,
+                    "rank": existing.rank if existing.rank is not None else rank,
+                }
             )
         else:
             sources_by_location[key] = ChatSource(
@@ -285,6 +396,10 @@ async def ask(
                 symbols=list(dict.fromkeys(symbols)),
                 start_line=start_line,
                 end_line=end_line,
+                origins=[origin],
+                entity_id=entity_id,
+                score=score,
+                rank=rank,
             )
 
     for item in built_context.items:
@@ -293,6 +408,10 @@ async def ask(
             [item.entity_name] if item.entity_name else [],
             item.start_line,
             item.end_line,
+            origin="qdrant",
+            entity_id=item.entity_id or None,
+            score=item.semantic_score,
+            rank=item.fusion_rank,
         )
     for evidence in built_context.graph_evidence:
         if evidence.file_path:
@@ -301,6 +420,10 @@ async def ask(
                 [evidence.entity_name] if evidence.entity_name else [],
                 evidence.line_start,
                 evidence.line_end,
+                origin="neo4j",
+                entity_id=evidence.entity_id or None,
+                score=None,
+                rank=evidence.rank,
             )
 
     existing_files = {
@@ -321,8 +444,12 @@ async def ask(
                 if symbol and path_only_key in sources_by_location:
                     existing = sources_by_location[path_only_key]
                     merged_symbols = list(dict.fromkeys(existing.symbols + [symbol]))
+                    merged_origins = list(dict.fromkeys([*existing.origins, "neo4j"]))
                     sources_by_location[path_only_key] = existing.model_copy(
-                        update={"symbols": merged_symbols}
+                        update={
+                            "symbols": merged_symbols,
+                            "origins": merged_origins,
+                        }
                     )
                 continue
             add_source(
@@ -330,6 +457,10 @@ async def ask(
                 [symbol] if symbol else [],
                 None,
                 None,
+                origin="neo4j",
+                entity_id=entity_id.strip() or None,
+                score=None,
+                rank=evidence.rank,
             )
             existing_files.add(norm_path)
 

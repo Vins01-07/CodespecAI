@@ -101,11 +101,17 @@ def build_rag_context_with_evidence(
 
     if eligible_items and remaining:
         heading = (
-            "\n\nRetrieved source code (vector-store chunk evidence; separate from Neo4j graph relationships):"
+            "\n\nRetrieved source code (Implementation evidence — vector-store chunk evidence; "
+            "separate from Neo4j graph relationships; establishes what code does, NOT caller relationships):"
         )
         if len(heading) <= remaining:
             sections.append(heading)
             remaining -= len(heading)
+
+    total_raw_snippet_chars = sum(len(item.text.strip()) + 120 for item in eligible_items)
+    per_item_cap: int | None = None
+    if compact_execution_flow and len(eligible_items) >= 2 and total_raw_snippet_chars > remaining and remaining > 0:
+        per_item_cap = remaining // len(eligible_items)
 
     for item in eligible_items:
         norm_path = item.file_path.replace("\\", "/")
@@ -121,27 +127,45 @@ def build_rag_context_with_evidence(
         )
         suffix = "\n[Retrieved snippet truncated]" if item.content_truncated else ""
         available_text = max(remaining - len(prefix) - len(suffix), 0)
-        if len(prefix) > remaining or available_text == 0:
+        if len(prefix) + len(suffix) >= remaining or available_text == 0:
+            if compact_execution_flow:
+                continue
             break
         snippet = item.text.strip()
-        truncated_here = len(snippet) > available_text
+        if per_item_cap is not None:
+            cap_for_text = per_item_cap - len(prefix) - len(suffix)
+            effective_limit = min(available_text, max(cap_for_text, 0))
+            if effective_limit == 0:
+                continue
+        else:
+            effective_limit = available_text
+        truncated_here = len(snippet) > effective_limit
         if truncated_here:
             suffix = "\n[Snippet truncated to fit context]"
-            available_text = max(remaining - len(prefix) - len(suffix), 0)
-            if available_text == 0:
+            effective_limit = min(
+                effective_limit,
+                max(remaining - len(prefix) - len(suffix), 0),
+            )
+            if effective_limit == 0:
+                if compact_execution_flow:
+                    continue
                 break
-        block = prefix + snippet[:available_text] + suffix
+        block = prefix + snippet[:effective_limit] + suffix
+        if len(block) > remaining:
+            if compact_execution_flow:
+                continue
+            break
         sections.append(block)
         remaining -= len(block)
         included_items.append(item)
-        if truncated_here or remaining <= 0:
+        if remaining <= 0 or (truncated_here and not compact_execution_flow):
             break
 
     include_graph_section = False
     if eligible_graph_evidence and remaining and not (compact_execution_flow and call_chain_summary):
         heading = (
-            "\n\nRetrieved Neo4j relationships (indexed graph evidence, not proof of runtime execution "
-            "or a complete execution path):"
+            "\n\nRetrieved Neo4j relationships (Execution-flow evidence — indexed graph evidence, "
+            "separate from source snippets; not proof of runtime execution or a complete execution path):"
         )
         if len(heading) <= remaining:
             sections.append(heading)
@@ -589,11 +613,318 @@ def _has_mixed_pipeline_evidence(paths: list[RetrievalGraphPath]) -> bool:
     return len(api_entries) > 1
 
 
+_LOW_LEVEL_DISPLAY_NOISE_SYMBOLS = frozenset(
+    {
+        "_sha256",
+        "_split_text",
+        "finish",
+        "_validate_vector",
+        "_chunks_for_segment",
+        "_chunks_for_text",
+        "_read_repository_file",
+        "_file_revision",
+        "_markdown_sections",
+        "_register_function",
+        "_get_client",
+    }
+)
+
+
+def _is_low_level_display_noise_path(path: RetrievalGraphPath) -> bool:
+    """Return True if a CALLS path ends in a low-level utility helper omitted from representative display."""
+    if not path.entity_ids:
+        return False
+    terminal = path.entity_ids[-1]
+    symbol = _short_symbol_name(terminal).casefold()
+    return symbol in _LOW_LEVEL_DISPLAY_NOISE_SYMBOLS
+
+
+def _select_representative_semantic_paths(
+    paths: list[RetrievalGraphPath],
+) -> list[RetrievalGraphPath]:
+    """Select one concise representative CALLS path per key semantic-indexing pipeline milestone."""
+    non_noise = [p for p in paths if not _is_low_level_display_noise_path(p)]
+    pool = non_noise if non_noise else paths
+
+    milestone_preds = [
+        lambda eid, fp, sym: _is_api_entrypoint_id(eid) and sym == "index_repository",
+        lambda eid, fp, sym: "/workers/tasks.py" in fp and sym == "index_repository_task",
+        lambda eid, fp, sym: "/core/indexing/workspace.py" in fp and sym == "resolve_repository_workspace",
+        lambda eid, fp, sym: "/workers/tasks.py" in fp and sym == "_build_embedding_provider",
+        lambda eid, fp, sym: "/core/vectors/store.py" in fp and sym == "ensure_collection",
+        lambda eid, fp, sym: "/core/indexing/service.py" in fp and sym == "index_repository",
+        lambda eid, fp, sym: "/core/indexing/service.py" in fp and sym == "_index_repository_locked",
+        lambda eid, fp, sym: (
+            ("/core/ingestion/scanner.py" in fp and sym == "scan")
+            or ("/core/indexing/service.py" in fp and sym == "_discover_files")
+        ),
+        lambda eid, fp, sym: "/core/parser/" in fp and sym in {"parse_file", "parse_files"},
+        lambda eid, fp, sym: "/core/chunking/service.py" in fp and sym in {"chunk_source_file", "chunk_markdown_file"},
+        lambda eid, fp, sym: "/core/vectors/indexer.py" in fp and sym == "index_file",
+        lambda eid, fp, sym: "/core/embeddings/service.py" in fp and sym == "embed_texts",
+        lambda eid, fp, sym: "/core/vectors/store.py" in fp and sym in {"upsert", "upsert_chunks"},
+    ]
+
+    selected: list[RetrievalGraphPath] = []
+    seen_rendered: set[str] = set()
+    for pred in milestone_preds:
+        matches: list[RetrievalGraphPath] = []
+        for path in pool:
+            if not path.entity_ids:
+                continue
+            terminal = path.entity_ids[-1]
+            fp = "/" + terminal.replace("\\", "/").split("::", 1)[0].strip().lstrip("./").casefold()
+            sym = _short_symbol_name(terminal).casefold()
+            if pred(terminal, fp, sym):
+                matches.append(path)
+        if not matches:
+            continue
+        # Prefer the shortest, cleanest path reaching the milestone (ties broken deterministically).
+        matches.sort(key=lambda p: (p.depth, " -> ".join(p.entity_ids)))
+        best = matches[0]
+        rendered = " -> ".join(best.entity_ids)
+        if rendered not in seen_rendered:
+            seen_rendered.add(rendered)
+            selected.append(best)
+    return selected
+
+
+_SEMANTIC_LOW_LEVEL_HELPER_NAMES = frozenset(
+    {
+        "_sha256",
+        "_split_text",
+        "finish",
+        "_validate_vector",
+        "_read_repository_file",
+        "_markdown_sections",
+        "should_ignore",
+        "get_parser",
+        "_file_revision",
+        "repository_id",
+        "_register_function",
+        "_chunks_for_segment",
+    }
+)
+
+
+def _is_low_level_semantic_helper(entity_id: str) -> bool:
+    return _short_symbol_name(entity_id) in _SEMANTIC_LOW_LEVEL_HELPER_NAMES
+
+
+def _main_chain_target_priority(src: str, dst: str) -> int:
+    src_sym = _short_symbol_name(src).casefold()
+    dst_sym = _short_symbol_name(dst).casefold()
+    dst_fp = "/" + dst.replace("\\", "/").split("::", 1)[0].strip().lstrip("./").casefold()
+    if _is_api_entrypoint_id(src) and _is_worker_task_id(dst):
+        return 0
+    if src_sym == "index_repository_task" and "/core/indexing/service.py" in dst_fp and dst_sym == "index_repository":
+        return 0
+    if "/core/indexing/service.py" in dst_fp and dst_sym == "_index_repository_locked":
+        return 0
+    return 10
+
+
+def format_semantic_indexing_execution_report(
+    question: str,
+    graph_evidence: list[GraphEvidence],
+    source_items: list[ContextItem] | None = None,
+    *,
+    truncated: bool = False,
+    source_truncated: bool = False,
+) -> str:
+    """Format connected CALLS edges, other outgoing calls, snippets, and evidence gaps."""
+    matching_paths = _eligible_outgoing_calls_paths(question, graph_evidence)
+    if not matching_paths:
+        return ""
+
+    primary_paths, _ = _split_disconnected_graph_builder_paths(matching_paths)
+
+    # Deduplicate all non-utility outgoing CALLS edges while keeping deterministic order.
+    all_edges: list[tuple[str, str]] = []
+    seen_edges: set[tuple[str, str]] = set()
+    outgoing: dict[str, list[str]] = {}
+    for path in primary_paths:
+        for i in range(len(path.entity_ids) - 1):
+            src, dst = path.entity_ids[i], path.entity_ids[i + 1]
+            if (src, dst) in seen_edges:
+                continue
+            if _is_low_level_semantic_helper(src) or _is_low_level_semantic_helper(dst):
+                continue
+            seen_edges.add((src, dst))
+            all_edges.append((src, dst))
+            outgoing.setdefault(src, []).append(dst)
+
+    if not all_edges:
+        return ""
+
+    # 1. Build ONE strictly connected main execution path starting from the API entry point.
+    root_candidates = [
+        src for src in outgoing if _is_api_entrypoint_id(src) and _short_symbol_name(src).casefold() == "index_repository"
+    ]
+    main_chain_edges: list[tuple[str, str]] = []
+    main_chain_set: set[tuple[str, str]] = set()
+    reachable_nodes: set[str] = set(root_candidates)
+    if root_candidates:
+        current = root_candidates[0]
+        visited_nodes: set[str] = {current}
+        while current in outgoing:
+            next_targets = [
+                dst
+                for dst in outgoing[current]
+                if dst not in visited_nodes and _main_chain_target_priority(current, dst) < 10
+            ]
+            if not next_targets:
+                break
+            next_targets.sort(key=lambda dst: _main_chain_target_priority(current, dst))
+            chosen = next_targets[0]
+            edge = (current, chosen)
+            main_chain_edges.append(edge)
+            main_chain_set.add(edge)
+            visited_nodes.add(chosen)
+            current = chosen
+
+    # Track every node reachable through verified edges, including branches after the main path.
+    pending = list(reachable_nodes)
+    while pending:
+        src = pending.pop()
+        for dst in outgoing.get(src, []):
+            if dst not in reachable_nodes:
+                reachable_nodes.add(dst)
+                pending.append(dst)
+
+    # Keep edges outside the verified API component separate from connected branches.
+    other_outgoing_by_caller: dict[str, list[str]] = {}
+    disconnected_edges: list[tuple[str, str]] = []
+    for src, dst in all_edges:
+        if (src, dst) in main_chain_set:
+            continue
+        if src in reachable_nodes:
+            other_outgoing_by_caller.setdefault(src, []).append(dst)
+        else:
+            disconnected_edges.append((src, dst))
+
+    # Index snippet items uniquely (no repeated explanations).
+    items = source_items or []
+    calls_nodes: set[str] = {node for edge in all_edges for node in edge}
+    has_concrete_tei_calls = any(
+        "TEIEmbeddingProvider::embed_texts" in dst for _, dst in all_edges
+    )
+    protocol_embed_targets = {
+        dst for _, dst in all_edges if "::EmbeddingProvider::embed_texts" in dst
+    }
+    has_protocol_embed_calls = bool(protocol_embed_targets)
+    has_protocol_to_concrete_tei_call = any(
+        src in protocol_embed_targets
+        and (
+            "DualModeEmbeddingProvider::embed_texts" in dst
+            or "TEIEmbeddingProvider::embed_texts" in dst
+        )
+        for src, dst in all_edges
+    )
+
+    lines: list[str] = ["**Verified execution path**"]
+    if main_chain_edges:
+        for idx, (src, dst) in enumerate(main_chain_edges, start=1):
+            lines.append(f"{idx}. `{src}` -> `{dst}`")
+    else:
+        lines.append("- No single connected chain from an API entry point was verified in retrieved CALLS evidence.")
+
+    if other_outgoing_by_caller:
+        lines.extend(["", "**Other verified outgoing calls (execution order not established)**"])
+        for src, targets in other_outgoing_by_caller.items():
+            for dst in targets:
+                protocol_label = (
+                    " (protocol)"
+                    if "::EmbeddingProvider::embed_texts" in dst
+                    else ""
+                )
+                lines.append(f"- `{src}` -> `{dst}`{protocol_label}")
+
+    if disconnected_edges:
+        disconnected_label = (
+            "the main execution path"
+            if main_chain_edges
+            else "the verified API entry point"
+        )
+        lines.extend(["", "**Disconnected graph evidence**"])
+        for src, dst in disconnected_edges:
+            protocol_label = (
+                " (protocol)" if "::EmbeddingProvider::embed_texts" in dst else ""
+            )
+            suffix = f"{protocol_label} (disconnected from {disconnected_label})"
+            lines.append(f"- `{src}` -> `{dst}`{suffix}")
+
+    # 3. Implementation details (each distinct Qdrant snippet explained ONCE).
+    impl_bullets: list[str] = []
+    seen_impl_keys: set[tuple[str, str]] = set()
+    for it in items:
+        norm_fp = it.file_path.replace("\\", "/").strip().lstrip("./")
+        sym = it.entity_name or it.entity_type or "chunk"
+        eid = it.entity_id or f"{norm_fp}::{sym}"
+        key = (norm_fp.casefold(), eid)
+        if key in seen_impl_keys:
+            continue
+        seen_impl_keys.add(key)
+        summary = _summarize_snippet_behavior(
+            it.text,
+            content_truncated=bool(getattr(it, "content_truncated", False)),
+        )
+        if not summary:
+            continue
+        in_calls = eid in calls_nodes or any(
+            node.endswith(f"::{sym}") and norm_fp.casefold() in node.replace("\\", "/").casefold()
+            for node in calls_nodes
+        )
+        if "TEIEmbeddingProvider::embed_texts" in eid and not has_concrete_tei_calls:
+            tag = " (snippet only; no verified CALLS edge)"
+        elif not in_calls:
+            tag = " (snippet only; no verified CALLS edge)"
+        else:
+            tag = ""
+        impl_bullets.append(
+            f"- `{it.file_path}:{it.start_line}-{it.end_line}` - `{sym}`{tag}: {summary}"
+        )
+
+    if impl_bullets:
+        lines.extend(["", "**Implementation details**"])
+        lines.extend(impl_bullets)
+
+    # 4. Evidence limitations (omitted completely when there are no meaningful gaps).
+    limitations: list[str] = []
+    if has_protocol_embed_calls and not has_protocol_to_concrete_tei_call:
+        limitations.append(
+            "CALLS evidence reaches protocol `EmbeddingProvider::embed_texts` but does not verify its "
+            "transition to concrete `DualModeEmbeddingProvider::embed_texts` or "
+            "`TEIEmbeddingProvider::embed_texts`."
+        )
+    elif any("TEIEmbeddingProvider::embed_texts" in (it.entity_id or "") for it in items) and not has_concrete_tei_calls:
+        limitations.append(
+            "Concrete `TEIEmbeddingProvider::embed_texts` caller edge is not established in retrieved Neo4j CALLS evidence."
+        )
+    if disconnected_edges:
+        limitations.append(
+            "One or more CALLS edges are disconnected from the verified API entry point or main execution path; intermediate transitions are not verified."
+        )
+    if truncated:
+        limitations.append("CALLS graph evidence was truncated; execution path may be partial.")
+    if source_truncated or any(getattr(it, "content_truncated", False) for it in items):
+        limitations.append(
+            "One or more source snippets were omitted or truncated to fit the context limit."
+        )
+
+    if limitations:
+        lines.extend(["", "**Evidence limitations**"])
+        lines.extend(f"- {lim}" for lim in limitations)
+
+    return "\n".join(lines)
+
+
 def format_execution_flow_report(
     question: str,
     graph_evidence: list[GraphEvidence],
     *,
     truncated: bool = False,
+    include_classification: bool = True,
 ) -> str:
     """Format exact outgoing CALLS counts, hop-grouped paths, and stage coverage deterministically."""
     matching_paths = _eligible_outgoing_calls_paths(question, graph_evidence)
@@ -669,7 +1000,7 @@ def format_execution_flow_report(
             lines.append(
                 "- Note: Coverage is incomplete; stages marked NOT VERIFIED have no verified CALLS edge in the retrieved paths."
             )
-        if execution_scope == "semantic_indexing" and not is_mixed:
+        if execution_scope == "semantic_indexing" and not is_mixed and include_classification:
             lines.extend(["", _format_semantic_indexing_categories(primary_paths)])
 
     graph_builder_section = _format_graph_builder_component_section(disconnected_gb_paths)
@@ -959,6 +1290,197 @@ _ABSENCE_OR_NEGATION_RE = re.compile(
 )
 
 
+_PLACEHOLDER_LOGIC_RE = re.compile(
+    r"\b(?:unretrieved\s+deeper\s+logic|deeper\s+unretrieved\s+logic|uninspected\s+internal\s+logic)\b",
+    re.IGNORECASE,
+)
+
+
+def _summarize_snippet_behavior(text: str, *, content_truncated: bool = False) -> str:
+    """Extract only behavior directly supported by the retrieved snippet text (never inferred)."""
+    if not text or not text.strip():
+        return "Behavior cannot be established from this snippet (empty or unretrieved)."
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    # Prefer the first docstring line if present
+    doc_lines: list[str] = []
+    in_doc = False
+    for line in lines:
+        if not in_doc and (line.startswith('"""') or line.startswith("'''")):
+            quote = line[:3]
+            inner = line[3:].strip()
+            if inner.endswith(quote) and len(inner) >= 3:
+                doc_lines.append(inner[:-3].strip())
+                break
+            if inner:
+                doc_lines.append(inner)
+                break
+            in_doc = True
+            continue
+        if in_doc:
+            cleaned = line.rstrip('"\'').strip()
+            if cleaned:
+                doc_lines.append(cleaned)
+                break
+    # Only emit claims whose concrete markers actually appear in the snippet
+    key_signals: list[str] = []
+    joined = "\n".join(lines)
+    if "/embed" in joined and "client.post" in joined:
+        extras: list[str] = []
+        if "inputs" in joined:
+            extras.append("`inputs`")
+        if "truncate" in joined and "True" in joined:
+            extras.append("`truncate=True`")
+        detail = f" with {' and '.join(extras)}" if extras else ""
+        key_signals.append(f"sends HTTP POST to `/embed`{detail}")
+    if "normalize_vector" in joined and "def normalize_vector" in joined:
+        key_signals.append("defines vector validation/L2 normalization in `normalize_vector`")
+    elif "normalize_vector(" in joined:
+        key_signals.append("calls `normalize_vector` on returned vectors")
+    if "uuid5" in joined and "CodeChunk(" in joined:
+        chunk_fields = [f for f in ("chunk_id", "content_hash", "file_revision") if f in joined]
+        fields_note = f" ({', '.join(f'`{f}`' for f in chunk_fields)})" if chunk_fields else ""
+        key_signals.append(f"constructs `CodeChunk` with `uuid5`-based ID{fields_note}")
+    elif "CodeChunk(" in joined:
+        key_signals.append("constructs `CodeChunk` records")
+    if "self.batch_size" in joined and "embed_texts" in joined:
+        key_signals.append("embeds chunks in batches via `embed_texts`")
+    if "PointStruct(" in joined:
+        pt_fields: list[str] = []
+        if "id=" in joined:
+            pt_fields.append("`id`")
+        if "vector=" in joined:
+            pt_fields.append("`vector`")
+        if "payload=" in joined:
+            pt_fields.append("`payload`")
+        pt_note = f" ({', '.join(pt_fields)})" if pt_fields else ""
+        key_signals.append(f"builds `PointStruct` points{pt_note}")
+    if "self.client.upsert(" in joined:
+        upsert_note = " with `wait=True`" if "wait=True" in joined else ""
+        key_signals.append(f"persists points via `client.upsert`{upsert_note}")
+    if "create_collection(" in joined:
+        col_details: list[str] = []
+        if "COSINE" in joined:
+            col_details.append("cosine distance")
+        if "create_payload_index" in joined:
+            col_details.append("payload indexes")
+        col_note = f" ({', '.join(col_details)})" if col_details else ""
+        key_signals.append(f"calls `create_collection`{col_note}")
+    if "TEIEmbeddingProvider(" in joined and "DualModeEmbeddingProvider(" in joined:
+        key_signals.append("constructs `TEIEmbeddingProvider` wrapped in `DualModeEmbeddingProvider`")
+    if "def format_chunk_for_embedding" in joined and "File:" in joined and "Language:" in joined:
+        key_signals.append("formats chunk text with `File:` and `Language:` context header")
+    if "_read_repository_file(" in joined and "file_revision" in joined:
+        rev_note = " and computes `file_revision` via `_sha256`" if "_sha256(" in joined else ""
+        key_signals.append(f"reads the repository file via `_read_repository_file`{rev_note}")
+    if "nested_functions" in joined and "summary.functions" in joined:
+        key_signals.append("collects functions and `nested_functions` from `summary`")
+    if "_chunks_for_segment(" in joined:
+        key_signals.append("chunks source segments via `_chunks_for_segment`")
+    if "def _chunks_for_text" in joined and "_split_text(" in joined:
+        key_signals.append("splits text into pieces via `_split_text`")
+
+    trunc_suffix = " (snippet is truncated; behavior may be incomplete)" if content_truncated else ""
+    if doc_lines and key_signals:
+        return f"{doc_lines[0]} ({'; '.join(key_signals[:2])}){trunc_suffix}."
+    if key_signals:
+        return f"Observed in snippet: {'; '.join(key_signals[:3])}{trunc_suffix}."
+    if doc_lines:
+        return f"{doc_lines[0]}{trunc_suffix}"
+    if content_truncated:
+        return "Snippet is truncated; implementation behavior cannot be fully established from this snippet alone."
+    return "Behavior cannot be established from this snippet alone."
+
+
+def format_concise_execution_flow_fallback(
+    question: str,
+    graph_evidence: list[GraphEvidence],
+    source_items: list[ContextItem],
+    *,
+    truncated: bool = False,
+    source_truncated: bool = False,
+) -> str:
+    """Build a non-duplicative grounded fallback separating implementation evidence from limitations."""
+    matching_paths = _eligible_outgoing_calls_paths(question, graph_evidence)
+    if not matching_paths:
+        return ""
+
+    primary_paths, _ = _split_disconnected_graph_builder_paths(matching_paths)
+    lines: list[str] = ["**C. IMPLEMENTATION DETAILS**"]
+    if source_items:
+        seen_entities: set[tuple[str, str]] = set()
+        tei_lines: list[str] = []
+        qdrant_lines: list[str] = []
+        other_lines: list[str] = []
+        for item in source_items:
+            norm_path = item.file_path.replace("\\", "/")
+            sym = item.entity_name or item.entity_type or "chunk"
+            entity_key = (norm_path, item.entity_id or sym)
+            if entity_key in seen_entities:
+                continue
+            seen_entities.add(entity_key)
+            summary = _summarize_snippet_behavior(
+                item.text,
+                content_truncated=bool(getattr(item, "content_truncated", False)),
+            )
+            detail = f": {summary}" if summary else ""
+            bullet = f"- `{item.file_path}:{item.start_line}-{item.end_line}` - `{sym}`{detail}"
+            if "/core/embeddings/" in norm_path or sym == "_build_embedding_provider":
+                tei_lines.append(bullet)
+            elif "/core/vectors/store.py" in norm_path:
+                qdrant_lines.append(bullet)
+            else:
+                other_lines.append(bullet)
+        if tei_lines:
+            lines.append("**TEI embedding**")
+            lines.extend(tei_lines)
+        if other_lines:
+            lines.append("**Chunking and indexing**")
+            lines.extend(other_lines)
+        if qdrant_lines:
+            lines.append("**Qdrant persistence**")
+            lines.extend(qdrant_lines)
+        lines.append(
+            "- Note: Source snippets show retrieved implementation code only and do not establish caller relationships."
+        )
+    else:
+        lines.append("- No source-code snippets were retrieved within the context limit.")
+
+    limitations: list[str] = []
+    execution_scope = detect_execution_flow_scope(question)
+    if execution_scope in {"semantic_indexing", "indexing_ingestion"}:
+        coverage = compute_execution_flow_coverage(primary_paths)
+        unverified = [stage for stage, status, _ in coverage if status != "VERIFIED"]
+        if unverified:
+            limitations.append(
+                "No verified CALLS edges were retrieved for: " + ", ".join(unverified) + "."
+            )
+    has_protocol_embed = any(
+        "::EmbeddingProvider::embed_texts" in eid
+        for path in primary_paths
+        for eid in path.entity_ids
+    )
+    if has_protocol_embed:
+        limitations.append(
+            "Neo4j CALLS links `SemanticIndexer::index_file` to the `EmbeddingProvider::embed_texts` protocol, not directly to `TEIEmbeddingProvider::embed_texts`."
+        )
+    if truncated:
+        limitations.append(
+            "CALLS graph evidence was truncated; deeper execution paths may be unavailable."
+        )
+    if source_truncated or any(getattr(it, "content_truncated", False) for it in source_items):
+        limitations.append(
+            "One or more source snippets were omitted or truncated to fit the context limit."
+        )
+    if not limitations:
+        limitations.append(
+            "No additional graph or source gaps were detected within the retrieved context."
+        )
+
+    lines.extend(["", "**D. EVIDENCE LIMITATIONS**"])
+    lines.extend(f"- {item}" for item in limitations)
+    return "\n".join(lines)
+
+
 def validate_execution_flow_explanation(
     explanation: str,
     graph_evidence: list[GraphEvidence],
@@ -1001,6 +1523,10 @@ def validate_execution_flow_explanation(
             allowed_symbols.add(item.entity_name)
         for token in _SNAKE_IDENT_RE.findall(item.text or ""):
             allowed_symbols.add(token)
+
+    # 0. Reject vague placeholder phrases for unretrieved code
+    if _PLACEHOLDER_LOGIC_RE.search(explanation):
+        violations.append("placeholder_unretrieved_logic")
 
     # 1. Reversed or wrong-caller CALLS direction check (arrows + active/passive prose)
     all_node_short_names: set[str] = {
