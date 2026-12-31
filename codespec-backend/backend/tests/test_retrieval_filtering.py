@@ -261,8 +261,14 @@ def test_context_and_chat_sources_only_include_evidence_sent_to_model():
     assert response.json()["completion_reason"] == "length"
     assert response.json()["eval_count"] == 1024
     assert "docs/README.md" not in captured["prompt"]
-    assert [source["file_path"] for source in response.json()["sources"]] == [
+    sources = response.json()["sources"]
+    assert [source["file_path"] for source in sources] == [
+        "src/a.py",
         "src/a.py",
         "src/seed.py",
     ]
-    assert response.json()["sources"][0]["symbols"] == ["run", "another"]
+    assert {
+        source["entity_id"]
+        for source in sources
+        if source["file_path"] == "src/a.py"
+    } == {"src/a.py::run", "src/a.py::another"}

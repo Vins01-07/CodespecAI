@@ -27,6 +27,8 @@ from app.core.retrieval.context import (
     format_execution_flow_report,
     format_semantic_indexing_execution_report,
     format_verified_execution_flow_explanation,
+    is_semantic_indexing_flow_only_query,
+    semantic_indexing_flow_source_entity_ids,
     validate_execution_flow_explanation,
 )
 from app.core.retrieval.filtering import (
@@ -46,6 +48,7 @@ from app.models.chat import (
     ChatAskResponse,
     ChatRetrievalSummary,
     ChatSource,
+    ChatSourceProvenance,
 )
 
 logger = logging.getLogger(__name__)
@@ -136,6 +139,92 @@ def _strip_duplicate_execution_flow_sections(text: str) -> str:
     return "\n".join(kept).strip()
 
 
+def _consolidate_source_ranges(sources: list[ChatSource]) -> list[ChatSource]:
+    """Merge overlapping or adjacent ranges for the same file and entity."""
+    grouped: dict[tuple[str, str], list[tuple[int, int, int, ChatSource]]] = {}
+    output: list[tuple[int, ChatSource]] = []
+
+    def normalized_entity_id(entity_id: str) -> str:
+        path, separator, symbol = entity_id.strip().partition("::")
+        normalized_path = path.replace("\\", "/")
+        return f"{normalized_path}::{symbol.strip()}" if separator else normalized_path
+
+    for index, source in enumerate(sources):
+        source_id = source.entity_id or (
+            f"{source.file_path}::{source.symbols[0]}" if source.symbols else ""
+        )
+        identity = normalized_entity_id(source_id) if source_id else ""
+        start = source.start_line
+        end = source.end_line
+        if not identity or start is None or end is None or start < 1 or end < start:
+            output.append((index, source))
+            continue
+
+        file_path = source.file_path.strip().replace("\\", "/")
+        grouped.setdefault((file_path, identity), []).append((index, start, end, source))
+
+    def merge_cluster(cluster: list[tuple[int, int, int, ChatSource]]) -> ChatSource:
+        ordered = [
+            source
+            for _, _, _, source in sorted(cluster, key=lambda entry: entry[0])
+        ]
+        first = ordered[0]
+        origins: list[str] = []
+        provenance: list[ChatSourceProvenance] = []
+        symbols: list[str] = []
+        for source in ordered:
+            for origin in source.origins:
+                if origin not in origins:
+                    origins.append(origin)
+            for item in source.provenance:
+                if item not in provenance:
+                    provenance.append(item)
+            for symbol in source.symbols:
+                if symbol not in symbols:
+                    symbols.append(symbol)
+
+        return first.model_copy(
+            update={
+                "symbols": symbols,
+                "start_line": min(start for _, start, _, _ in cluster),
+                "end_line": max(end for _, _, end, _ in cluster),
+                "origins": origins,
+                "entity_id": next(
+                    (source.entity_id for source in ordered if source.entity_id), None
+                ),
+                "score": next(
+                    (source.score for source in ordered if source.score is not None),
+                    None,
+                ),
+                "rank": next(
+                    (source.rank for source in ordered if source.rank is not None),
+                    None,
+                ),
+                "provenance": provenance,
+            }
+        )
+
+    for entries in grouped.values():
+        entries.sort(key=lambda entry: (entry[1], entry[2], entry[0]))
+        cluster: list[tuple[int, int, int, ChatSource]] = []
+        cluster_end = 0
+        for entry in entries:
+            index, start, end, _ = entry
+            if cluster and start > cluster_end + 1:
+                output.append((min(item[0] for item in cluster), merge_cluster(cluster)))
+                cluster = []
+            if not cluster:
+                cluster_end = end
+            else:
+                cluster_end = max(cluster_end, end)
+            cluster.append(entry)
+        if cluster:
+            output.append((min(item[0] for item in cluster), merge_cluster(cluster)))
+
+    output.sort(key=lambda entry: entry[0])
+    return [source for _, source in output]
+
+
 @router.post(
     "/ask",
     response_model=ChatAskResponse,
@@ -200,13 +289,20 @@ async def ask(
         execution_scope == "semantic_indexing"
         and is_implementation_detail_query(body.question)
     )
-    if use_semantic_impl_report:
+    use_semantic_indexing_flow_only = is_semantic_indexing_flow_only_query(
+        body.question
+    )
+    use_semantic_edge_first_report = (
+        use_semantic_impl_report or use_semantic_indexing_flow_only
+    )
+    if use_semantic_edge_first_report:
         execution_flow_report = format_semantic_indexing_execution_report(
             body.question,
             retrieval.graph_evidence,
             built_context.items,
             truncated=graph_evidence_truncated,
             source_truncated=source_chunks_truncated,
+            include_implementation_details=use_semantic_impl_report,
         )
     else:
         execution_flow_report = format_execution_flow_report(
@@ -216,7 +312,7 @@ async def ask(
             include_classification=False,
         )
     generation = None
-    if use_semantic_impl_report:
+    if use_semantic_edge_first_report:
         answer = execution_flow_report or _SEMANTIC_INDEXING_NO_PATH_RESPONSE
     elif not built_context.items and not built_context.graph_evidence and not execution_flow_report:
         answer = (
@@ -363,7 +459,37 @@ async def ask(
                 detail="LLM service is temporarily unavailable",
             ) from exc
 
-    sources_by_location: dict[tuple[str, int, int], ChatSource] = {}
+    sources_by_location: dict[tuple[str, int, int, str], ChatSource] = {}
+
+    def normalized_entity_id(entity_id: str | None) -> str:
+        if not entity_id:
+            return ""
+        path, separator, symbol = entity_id.strip().partition("::")
+        normalized_path = path.replace("\\", "/")
+        return f"{normalized_path}::{symbol.strip()}" if separator else normalized_path
+
+    flow_source_entity_ids = (
+        {
+            normalized_entity_id(entity_id)
+            for entity_id in semantic_indexing_flow_source_entity_ids(
+                body.question, retrieval.graph_evidence
+            )
+        }
+        if use_semantic_indexing_flow_only
+        else None
+    )
+
+    def should_include_source(
+        entity_id: str | None,
+        file_path: str,
+        symbol: str | None,
+    ) -> bool:
+        if flow_source_entity_ids is None:
+            return True
+        source_id = entity_id or (
+            f"{file_path}::{symbol}" if symbol else ""
+        )
+        return normalized_entity_id(source_id) in flow_source_entity_ids
 
     def add_source(
         file_path: str,
@@ -376,11 +502,29 @@ async def ask(
         score: float | None = None,
         rank: int | None = None,
     ) -> None:
-        key = (file_path, start_line or 0, end_line or start_line or 0)
+        normalized_path = file_path.replace("\\", "/")
+        identity = normalized_entity_id(entity_id)
+        if not identity and symbols:
+            identity = f"{normalized_path}::{symbols[0]}"
+        key = (
+            normalized_path,
+            start_line or 0,
+            end_line or start_line or 0,
+            identity,
+        )
+        provenance = ChatSourceProvenance(
+            origin=origin,
+            entity_id=entity_id,
+            score=score,
+            rank=rank,
+        )
         existing = sources_by_location.get(key)
         if existing:
             merged_symbols = list(dict.fromkeys(existing.symbols + symbols))
             merged_origins = list(dict.fromkeys([*existing.origins, origin]))
+            merged_provenance = list(existing.provenance)
+            if provenance not in merged_provenance:
+                merged_provenance.append(provenance)
             sources_by_location[key] = existing.model_copy(
                 update={
                     "symbols": merged_symbols,
@@ -388,6 +532,7 @@ async def ask(
                     "entity_id": existing.entity_id or entity_id,
                     "score": existing.score if existing.score is not None else score,
                     "rank": existing.rank if existing.rank is not None else rank,
+                    "provenance": merged_provenance,
                 }
             )
         else:
@@ -400,9 +545,16 @@ async def ask(
                 entity_id=entity_id,
                 score=score,
                 rank=rank,
+                provenance=[provenance],
             )
 
     for item in built_context.items:
+        if not should_include_source(
+            item.entity_id or None,
+            item.file_path,
+            item.entity_name,
+        ):
+            continue
         add_source(
             item.file_path,
             [item.entity_name] if item.entity_name else [],
@@ -415,6 +567,12 @@ async def ask(
         )
     for evidence in built_context.graph_evidence:
         if evidence.file_path:
+            if not should_include_source(
+                evidence.entity_id or None,
+                evidence.file_path,
+                evidence.entity_name,
+            ):
+                continue
             add_source(
                 evidence.file_path,
                 [evidence.entity_name] if evidence.entity_name else [],
@@ -426,9 +584,6 @@ async def ask(
                 rank=evidence.rank,
             )
 
-    existing_files = {
-        src.file_path.replace("\\", "/") for src in sources_by_location.values()
-    }
     for evidence in built_context.graph_evidence:
         for entity_id in evidence.path.entity_ids:
             if not entity_id or not entity_id.strip():
@@ -438,17 +593,36 @@ async def ask(
             if not norm_path:
                 continue
             symbol = raw_symbol.strip() if sep else ""
-            if norm_path in existing_files:
-                # Only merge symbols into path-only entries (no line range) to avoid misattributing lines.
-                path_only_key = (norm_path, 0, 0)
-                if symbol and path_only_key in sources_by_location:
-                    existing = sources_by_location[path_only_key]
-                    merged_symbols = list(dict.fromkeys(existing.symbols + [symbol]))
+            graph_entity_id = entity_id.strip()
+            if flow_source_entity_ids is not None and (
+                normalized_entity_id(graph_entity_id) not in flow_source_entity_ids
+            ):
+                continue
+            graph_identity = normalized_entity_id(graph_entity_id)
+            matching_keys = [
+                key
+                for key, source in sources_by_location.items()
+                if normalized_entity_id(source.entity_id) == graph_identity
+            ]
+            provenance = ChatSourceProvenance(
+                origin="neo4j",
+                entity_id=graph_entity_id,
+                score=None,
+                rank=evidence.rank,
+            )
+            if matching_keys:
+                for key in matching_keys:
+                    existing = sources_by_location[key]
                     merged_origins = list(dict.fromkeys([*existing.origins, "neo4j"]))
-                    sources_by_location[path_only_key] = existing.model_copy(
+                    merged_provenance = list(existing.provenance)
+                    if provenance not in merged_provenance:
+                        merged_provenance.append(provenance)
+                    sources_by_location[key] = existing.model_copy(
                         update={
-                            "symbols": merged_symbols,
+                            "symbols": list(dict.fromkeys(existing.symbols + ([symbol] if symbol else []))),
                             "origins": merged_origins,
+                            "rank": existing.rank if existing.rank is not None else evidence.rank,
+                            "provenance": merged_provenance,
                         }
                     )
                 continue
@@ -458,15 +632,14 @@ async def ask(
                 None,
                 None,
                 origin="neo4j",
-                entity_id=entity_id.strip() or None,
+                entity_id=graph_entity_id or None,
                 score=None,
                 rank=evidence.rank,
             )
-            existing_files.add(norm_path)
 
     return ChatAskResponse(
         answer=answer,
-        sources=list(sources_by_location.values()),
+        sources=_consolidate_source_ranges(list(sources_by_location.values())),
         retrieval=ChatRetrievalSummary(
             qdrant_results=len(retrieval.items),
             neo4j_results=len(retrieval.graph_evidence),

@@ -121,7 +121,7 @@ def test_chat_sources_include_intermediate_multi_hop_graph_path_files():
     assert by_path["backend/services/comparison_engine.py"]["start_line"] is None
 
 
-def test_chat_sources_deduplicate_path_files_and_merge_symbols():
+def test_chat_sources_deduplicate_same_entities_and_keep_distinct_path_entities():
     repo_url = "https://example.com/org/app.git"
     repo_id = repository_id(repo_url)
     response = HybridRetrievalResponse(
@@ -173,12 +173,21 @@ def test_chat_sources_deduplicate_path_files_and_merge_symbols():
 
     body = _ask({repo_url: response}, repo_url, "Who calls run?")
     mid_sources = [s for s in body["sources"] if s["file_path"] == "src/mid.py"]
-    assert len(mid_sources) == 1
-    assert mid_sources[0]["symbols"] == ["step_one", "step_two"]
-    # Already-lined entry.py must not gain a duplicate path-only source
+    assert len(mid_sources) == 2
+    assert {tuple(source["symbols"]) for source in mid_sources} == {
+        ("step_one",),
+        ("step_two",),
+    }
+    assert all(source["origins"] == ["neo4j"] for source in mid_sources)
+    # The same entry entity keeps its line range and gains graph provenance.
     entry_sources = [s for s in body["sources"] if s["file_path"] == "src/entry.py"]
     assert len(entry_sources) == 1
     assert entry_sources[0]["start_line"] == 1
+    assert entry_sources[0]["origins"] == ["qdrant", "neo4j"]
+    assert [
+        (item["origin"], item["rank"])
+        for item in entry_sources[0]["provenance"]
+    ] == [("qdrant", 1), ("neo4j", 1), ("neo4j", 2)]
 
 
 def test_chat_sources_skip_empty_and_malformed_entity_ids():
@@ -233,3 +242,332 @@ def test_chat_sources_preserve_repository_isolation():
     body_a = _ask({repo_a: resp_a, repo_b: resp_b}, repo_a, "Explain run_a")
     assert [s["file_path"] for s in body_a["sources"]] == ["alpha/core.py"]
     assert "beta/core.py" not in {s["file_path"] for s in body_a["sources"]}
+
+
+def test_chat_sources_preserve_qdrant_and_neo4j_provenance():
+    repo_url = "https://example.com/org/provenance.git"
+    repo_id = repository_id(repo_url)
+    qdrant_only = ContextItem(
+        chunk_id=f"{repo_id}:app/embed.py::embed_texts",
+        repository_id=repo_id,
+        file_path="app/embed.py",
+        entity_id="app/embed.py::embed_texts",
+        entity_name="embed_texts",
+        entity_type="function",
+        language="python",
+        start_line=10,
+        end_line=40,
+        text="def embed_texts(texts): pass",
+        semantic_score=0.82,
+        fusion_score=0.5,
+        fusion_rank=1,
+    )
+    response = HybridRetrievalResponse(
+        repository_id=repo_id,
+        query_id="q-prov",
+        items=[qdrant_only],
+        graph_evidence=[
+            GraphEvidence(
+                entity_id="app/store.py::upsert",
+                entity_kind="Function",
+                entity_name="upsert",
+                file_path="app/store.py",
+                line_start=50,
+                line_end=90,
+                rank=2,
+                path=RetrievalGraphPath(
+                    entity_ids=[
+                        "app/api.py::entry",
+                        "app/worker.py::run_task",
+                        "app/store.py::upsert",
+                    ],
+                    relationships=["CALLS", "CALLS"],
+                    directions=["outgoing", "outgoing"],
+                    depth=2,
+                ),
+            )
+        ],
+        truncated=False,
+    )
+
+    body = _ask({repo_url: response}, repo_url, "How does entry persist vectors?")
+    by_path = {s["file_path"]: s for s in body["sources"]}
+
+    # Qdrant-only source
+    assert by_path["app/embed.py"]["origins"] == ["qdrant"]
+    assert by_path["app/embed.py"]["entity_id"] == "app/embed.py::embed_texts"
+    assert by_path["app/embed.py"]["score"] == 0.82
+    assert by_path["app/embed.py"]["rank"] == 1
+    assert by_path["app/embed.py"]["provenance"] == [
+        {
+            "origin": "qdrant",
+            "entity_id": "app/embed.py::embed_texts",
+            "score": 0.82,
+            "rank": 1,
+        }
+    ]
+    assert by_path["app/embed.py"]["start_line"] == 10
+    assert by_path["app/embed.py"]["end_line"] == 40
+
+    # Neo4j-only terminal source (score remains null, not invented)
+    assert by_path["app/store.py"]["origins"] == ["neo4j"]
+    assert by_path["app/store.py"]["entity_id"] == "app/store.py::upsert"
+    assert by_path["app/store.py"]["score"] is None
+    assert by_path["app/store.py"]["rank"] == 2
+    assert by_path["app/store.py"]["provenance"] == [
+        {
+            "origin": "neo4j",
+            "entity_id": "app/store.py::upsert",
+            "score": None,
+            "rank": 2,
+        }
+    ]
+
+    # Intermediate graph-path sources preserve Neo4j provenance
+    assert by_path["app/api.py"]["origins"] == ["neo4j"]
+    assert by_path["app/api.py"]["entity_id"] == "app/api.py::entry"
+    assert by_path["app/api.py"]["score"] is None
+    assert by_path["app/api.py"]["rank"] == 2
+    assert by_path["app/worker.py"]["origins"] == ["neo4j"]
+    assert by_path["app/worker.py"]["entity_id"] == "app/worker.py::run_task"
+
+    # Backward-compatible top-level response fields preserved
+    assert {"answer", "sources", "retrieval", "model", "complete", "completion_reason", "eval_count"} <= set(body.keys())
+
+
+def test_chat_sources_merge_same_location_qdrant_and_neo4j_origins():
+    repo_url = "https://example.com/org/merge.git"
+    repo_id = repository_id(repo_url)
+    shared_item = ContextItem(
+        chunk_id=f"{repo_id}:app/indexer.py::index_file",
+        repository_id=repo_id,
+        file_path="app/indexer.py",
+        entity_id="app/indexer.py::index_file",
+        entity_name="index_file",
+        entity_type="function",
+        language="python",
+        start_line=20,
+        end_line=60,
+        text="def index_file(): pass",
+        semantic_score=None,  # Missing score must remain null
+        fusion_score=0.4,
+        fusion_rank=3,
+    )
+    response = HybridRetrievalResponse(
+        repository_id=repo_id,
+        query_id="q-merge",
+        items=[shared_item],
+        graph_evidence=[
+            GraphEvidence(
+                entity_id="app/indexer.py::index_file",
+                entity_kind="Function",
+                entity_name="index_file",
+                file_path="app/indexer.py",
+                line_start=20,
+                line_end=60,
+                rank=1,
+                path=RetrievalGraphPath(
+                    entity_ids=["app/service.py::run", "app/indexer.py::index_file"],
+                    relationships=["CALLS"],
+                    directions=["outgoing"],
+                    depth=1,
+                ),
+            )
+        ],
+        truncated=False,
+    )
+
+    body = _ask({repo_url: response}, repo_url, "Explain index_file")
+    indexer_sources = [s for s in body["sources"] if s["file_path"] == "app/indexer.py"]
+    assert len(indexer_sources) == 1
+    src = indexer_sources[0]
+    assert src["origins"] == ["qdrant", "neo4j"]
+    assert src["symbols"] == ["index_file"]
+    assert src["start_line"] == 20
+    assert src["end_line"] == 60
+    assert src["entity_id"] == "app/indexer.py::index_file"
+    assert src["score"] is None
+    assert src["rank"] == 3
+    assert src["provenance"] == [
+        {
+            "origin": "qdrant",
+            "entity_id": "app/indexer.py::index_file",
+            "score": None,
+            "rank": 3,
+        },
+        {
+            "origin": "neo4j",
+            "entity_id": "app/indexer.py::index_file",
+            "score": None,
+            "rank": 1,
+        },
+    ]
+
+
+def test_chat_sources_keep_distinct_entities_at_identical_locations_and_same_file_paths():
+    repo_url = "https://example.com/org/provenance-collision.git"
+    repo_id = repository_id(repo_url)
+    shared_path = "app/shared.py"
+    qdrant_entity = f"{shared_path}::semantic_helper"
+    graph_entity = f"{shared_path}::production_entry"
+    intermediate_entity = f"{shared_path}::task_history_helper"
+    qdrant_item = ContextItem(
+        chunk_id=f"{repo_id}:{qdrant_entity}:10",
+        repository_id=repo_id,
+        file_path=shared_path,
+        entity_id=qdrant_entity,
+        entity_name="semantic_helper",
+        entity_type="function",
+        language="python",
+        start_line=10,
+        end_line=20,
+        text="def semantic_helper(): pass",
+        semantic_score=0.75,
+        fusion_score=0.4,
+        fusion_rank=2,
+    )
+    graph_evidence = GraphEvidence(
+        entity_id=graph_entity,
+        entity_kind="Function",
+        entity_name="production_entry",
+        file_path=shared_path,
+        line_start=10,
+        line_end=20,
+        rank=1,
+        path=RetrievalGraphPath(
+            entity_ids=[intermediate_entity, graph_entity],
+            relationships=["CALLS"],
+            directions=["outgoing"],
+            depth=1,
+        ),
+    )
+    response = HybridRetrievalResponse(
+        repository_id=repo_id,
+        query_id="q-collision",
+        items=[qdrant_item],
+        graph_evidence=[graph_evidence],
+        truncated=False,
+    )
+
+    body = _ask({repo_url: response}, repo_url, "Trace production_entry")
+    shared_sources = [source for source in body["sources"] if source["file_path"] == shared_path]
+    by_entity = {source["entity_id"]: source for source in shared_sources}
+
+    assert set(by_entity) == {qdrant_entity, graph_entity, intermediate_entity}
+    assert by_entity[qdrant_entity]["origins"] == ["qdrant"]
+    assert by_entity[graph_entity]["origins"] == ["neo4j"]
+    assert by_entity[intermediate_entity]["origins"] == ["neo4j"]
+    assert by_entity[qdrant_entity]["provenance"][0]["rank"] == 2
+    assert by_entity[graph_entity]["provenance"][0]["rank"] == 1
+    assert by_entity[intermediate_entity]["provenance"][0]["rank"] == 1
+
+
+def test_chat_sources_merge_overlapping_and_contained_ranges_with_all_provenance():
+    repo_url = "https://example.com/org/source-range-merge.git"
+    repo_id = repository_id(repo_url)
+    tasks_file = "app/workers/tasks.py"
+    task_entity = f"{tasks_file}::index_repository_task"
+
+    def item(file_path: str, symbol: str, start: int, end: int, score: float, rank: int) -> ContextItem:
+        return _item(repo_id, file_path, symbol, start, end).model_copy(
+            update={"semantic_score": score, "fusion_rank": rank}
+        )
+
+    task_ranges = [
+        item(tasks_file, "index_repository_task", 455, 517, 0.81, 1),
+        item(tasks_file, "index_repository_task", 559, 594, 0.72, 2),
+        item(tasks_file, "index_repository_task", 516, 560, 0.65, 3),
+        item(tasks_file, "index_repository_task", 455, 594, 0.95, 4),
+    ]
+    contained_ranges = [
+        item(tasks_file, "contained_fn", 100, 110, 0.8, 5),
+        item(tasks_file, "contained_fn", 103, 107, 0.7, 6),
+    ]
+    adjacent_ranges = [
+        item(tasks_file, "adjacent_fn", 200, 210, 0.8, 7),
+        item(tasks_file, "adjacent_fn", 211, 220, 0.7, 8),
+    ]
+    separate_ranges = [
+        item(tasks_file, "separate_fn", 300, 310, 0.8, 9),
+        item(tasks_file, "separate_fn", 312, 320, 0.7, 10),
+        item(tasks_file, "different_fn", 300, 310, 0.6, 11),
+        item("app/workers/archive.py", "index_repository_task", 455, 594, 0.5, 12),
+    ]
+    response = HybridRetrievalResponse(
+        repository_id=repo_id,
+        query_id="q-range-merge",
+        items=[
+            *task_ranges,
+            *contained_ranges,
+            *adjacent_ranges,
+            *separate_ranges,
+        ],
+        graph_evidence=[
+            GraphEvidence(
+                entity_id=task_entity,
+                entity_kind="Function",
+                entity_name="index_repository_task",
+                file_path=tasks_file,
+                line_start=455,
+                line_end=594,
+                rank=13,
+                path=RetrievalGraphPath(
+                    entity_ids=["app/api.py::submit", task_entity],
+                    relationships=["CALLS"],
+                    directions=["outgoing"],
+                    depth=1,
+                ),
+            )
+        ],
+        truncated=False,
+    )
+
+    body = _ask(
+        {repo_url: response},
+        repo_url,
+        "Explain source range aggregation.",
+    )
+    sources = body["sources"]
+
+    task_sources = [source for source in sources if source["entity_id"] == task_entity]
+    assert len(task_sources) == 1
+    task_source = task_sources[0]
+    assert (task_source["start_line"], task_source["end_line"]) == (455, 594)
+    assert {
+        (provenance["origin"], provenance["rank"], provenance["score"])
+        for provenance in task_source["provenance"]
+    } == {
+        ("qdrant", 1, 0.81),
+        ("qdrant", 2, 0.72),
+        ("qdrant", 3, 0.65),
+        ("qdrant", 4, 0.95),
+        ("neo4j", 13, None),
+    }
+
+    contained_source = next(
+        source for source in sources if source["entity_id"] == f"{tasks_file}::contained_fn"
+    )
+    assert (contained_source["start_line"], contained_source["end_line"]) == (100, 110)
+
+    adjacent_source = next(
+        source for source in sources if source["entity_id"] == f"{tasks_file}::adjacent_fn"
+    )
+    assert (adjacent_source["start_line"], adjacent_source["end_line"]) == (200, 220)
+
+    separate_fn_sources = [
+        source for source in sources if source["entity_id"] == f"{tasks_file}::separate_fn"
+    ]
+    assert {
+        (source["start_line"], source["end_line"]) for source in separate_fn_sources
+    } == {(300, 310), (312, 320)}
+    assert any(
+        source["entity_id"] == f"{tasks_file}::different_fn"
+        and (source["start_line"], source["end_line"]) == (300, 310)
+        for source in sources
+    )
+    assert any(
+        source["file_path"] == "app/workers/archive.py"
+        and source["entity_id"] == "app/workers/archive.py::index_repository_task"
+        and (source["start_line"], source["end_line"]) == (455, 594)
+        for source in sources
+    )

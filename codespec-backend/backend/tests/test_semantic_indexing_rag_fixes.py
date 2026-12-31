@@ -16,11 +16,13 @@ from app.core.retrieval.context import (
     build_rag_context_with_evidence,
     format_concise_execution_flow_fallback,
     format_execution_flow_report,
+    is_semantic_indexing_flow_only_query,
     validate_execution_flow_explanation,
 )
 from app.core.retrieval.filtering import (
     extract_implementation_lookup_symbols,
     is_implementation_detail_query,
+    is_semantic_indexing_query,
 )
 from app.core.retrieval.service import HybridRetrievalService
 from app.core.vectors.store import VectorHit
@@ -35,6 +37,9 @@ REPO_URL = "https://github.com/Vins01-07/CodespecAI.git"
 SEMANTIC_QUESTION = (
     "Explain the semantic indexing pipeline, including how code chunks are embedded "
     "using TEI and persisted in Qdrant. Give the actual source file paths and execution sequence."
+)
+FLOW_ONLY_QUESTION = (
+    "Trace the semantic indexing execution sequence from API entry to Qdrant persistence."
 )
 
 API_INDEX = "app/api/routes/repos.py::index_repository"
@@ -117,6 +122,7 @@ def _post_ask(
     retrieval: HybridRetrievalResponse,
     llm_answer: str,
     llm_calls: list[None] | None = None,
+    question: str = SEMANTIC_QUESTION,
 ) -> dict:
     class _FakeRetrieval:
         def search(self, *args, **kwargs):
@@ -141,7 +147,7 @@ def _post_ask(
         with TestClient(app) as client:
             resp = client.post(
                 "/api/v1/chat/ask",
-                json={"repository_url": REPO_URL, "question": SEMANTIC_QUESTION},
+                json={"repository_url": REPO_URL, "question": question},
             )
             assert resp.status_code == 200
             return resp.json()
@@ -218,16 +224,101 @@ def test_implementation_query_retrieves_tei_and_qdrant_snippets_with_small_top_k
     retrieved_ids = {item.entity_id for item in result.items}
     assert BUILD_PROVIDER in retrieved_ids
     assert TEI_EMBED in retrieved_ids
-    assert FORMAT_CHUNK in retrieved_ids
+    assert CHUNK_FN in retrieved_ids
     assert INDEX_FILE in retrieved_ids
     assert QDRANT_UPSERT in retrieved_ids
     assert QDRANT_ENSURE in retrieved_ids
+    assert len(result.items) == 6
+    assert result.truncated is True
     # Exact paths preserved verbatim
     retrieved_paths = {item.file_path for item in result.items}
     assert "app/workers/tasks.py" in retrieved_paths
     assert "app/core/embeddings/service.py" in retrieved_paths
     assert "app/core/vectors/indexer.py" in retrieved_paths
     assert "app/core/vectors/store.py" in retrieved_paths
+
+
+def test_implementation_detail_classifier_separates_flow_from_mechanism_queries():
+    positive = (
+        "How are semantic indexing chunks embedded and persisted in Qdrant?",
+        "Explain the implementation details of TEI embedding and Qdrant upsert.",
+        "Trace the semantic indexing sequence and explain how chunks are embedded.",
+    )
+    negative = (
+        "Trace the semantic indexing execution flow from API to Qdrant.",
+        "Trace the semantic indexing pipeline through chunking and upsert.",
+        "What is Qdrant?",
+        "Explain the semantic indexing pipeline.",
+    )
+
+    assert all(is_implementation_detail_query(query) for query in positive)
+    assert all(not is_implementation_detail_query(query) for query in negative)
+    assert is_semantic_indexing_flow_only_query(FLOW_ONLY_QUESTION)
+    assert not is_semantic_indexing_flow_only_query(
+        "Trace the execution flow of index_repository"
+    )
+    assert is_semantic_indexing_query(positive[0])
+
+
+def test_implementation_lookup_runs_for_semantic_details_without_execution_trace():
+    query = "How are semantic indexing chunks embedded and persisted in Qdrant?"
+    hits = [
+        _hit(BUILD_PROVIDER, "def _build_embedding_provider(): pass"),
+        _hit(TEI_EMBED, "def embed_texts(self, texts): pass"),
+        _hit(CHUNK_FN, "def chunk_source_file(): pass"),
+        _hit(INDEX_FILE, "def index_file(): pass"),
+        _hit(QDRANT_UPSERT, "def upsert(self, chunks, vectors): pass"),
+        _hit(QDRANT_ENSURE, "def ensure_collection(self): pass"),
+    ]
+
+    result = _run_impl_retrieval(hits, top_k=10, query=query)
+
+    assert {item.entity_id for item in result.items} >= {
+        BUILD_PROVIDER,
+        TEI_EMBED,
+        CHUNK_FN,
+        INDEX_FILE,
+        QDRANT_UPSERT,
+        QDRANT_ENSURE,
+    }
+
+
+def test_overlapping_exact_and_implementation_hits_receive_one_ranking_boost():
+    query = "How does QdrantVectorStore upsert vectors in semantic indexing?"
+    hit = _hit(QDRANT_UPSERT, "def upsert(self, chunks, vectors): pass")
+
+    class _FakeEmbedding:
+        def embed_texts(self, texts: list[str]) -> list[list[float]]:
+            return [[1.0, 0.0] for _ in texts]
+
+    class _OverlappingVectorStore:
+        def __init__(self) -> None:
+            self.lookup_calls = 0
+
+        def search(self, repo_key, vector, top_k, score_threshold):
+            return []
+
+        def get_chunks_for_entity_names(self, repo_key, entity_names, limit=100):
+            self.lookup_calls += 1
+            return [hit]
+
+        def get_chunks_for_entities(self, repo_key, entity_ids, limit=500):
+            return []
+
+    class _EmptyGraph:
+        def find_entities_by_name(self, repo_url, entity_names, limit=50):
+            return []
+
+        def expand(self, repo_url, seed_ids, depth=1, limit=100, **kwargs):
+            return []
+
+    vector_store = _OverlappingVectorStore()
+    service = HybridRetrievalService(_FakeEmbedding(), vector_store, _EmptyGraph())
+    result = service.search(REPO_URL, query, top_k=6, graph_depth=0)
+
+    assert vector_store.lookup_calls == 2
+    assert len(result.items) == 1
+    assert round(result.items[0].fusion_score, 8) == round(1.5 / 61, 8)
 
 
 def test_chat_ask_renders_authoritative_execution_flow_once_without_classification_duplication():
@@ -258,12 +349,15 @@ def test_chat_ask_renders_authoritative_execution_flow_once_without_classificati
         "**EVIDENCE LIMITATIONS**\n"
         "- Deeper call paths beyond the retrieved CALLS evidence were not retrieved."
     )
-    body = _post_ask(retrieval, llm_answer)
+    llm_calls: list[None] = []
+    body = _post_ask(retrieval, llm_answer, llm_calls)
     answer = body["answer"]
 
     # Deterministic edge-first report is authoritative; no legacy A/B/C/D or hop counts.
+    assert llm_calls == []
     assert answer.count("**Verified execution path**") == 1
     assert "**Other verified outgoing calls (execution order not established)**" in answer
+    assert "**Implementation details**" in answer
     assert "**A. STAGE-BY-STAGE CALLS EVIDENCE**" not in answer
     assert "**A. VERIFIED EXECUTION SEQUENCE**" not in answer
     assert "**B. RELEVANT CALLS EVIDENCE" not in answer
@@ -286,6 +380,117 @@ def test_chat_ask_renders_authoritative_execution_flow_once_without_classificati
     assert {"answer", "sources", "retrieval", "model", "complete", "completion_reason", "eval_count"} <= set(body.keys())
     assert body["complete"] is True
     assert body["completion_reason"] is None
+
+
+def test_flow_only_semantic_indexing_uses_edge_first_report_and_filters_source_branches():
+    workspace_fn = "app/core/indexing/workspace.py::resolve_repository_workspace"
+    task_history_fn = "app/core/task_history.py::TaskHistoryRepository::record_submitted"
+    graph_evidence = [
+        _calls_ev([API_INDEX, TASK_INDEX], rank=1),
+        _calls_ev([API_INDEX, workspace_fn], rank=2),
+        _calls_ev([API_INDEX, TASK_INDEX, SVC_INDEX], rank=3),
+        _calls_ev([API_INDEX, TASK_INDEX, task_history_fn, SVC_LOCKED], rank=4),
+        _calls_ev([API_INDEX, TASK_INDEX, SVC_INDEX, SVC_LOCKED], rank=5),
+        _calls_ev([API_INDEX, TASK_INDEX, SVC_INDEX, SVC_LOCKED, INDEX_FILE], rank=6),
+        _calls_ev(
+            [API_INDEX, TASK_INDEX, SVC_INDEX, SVC_LOCKED, INDEX_FILE, PROTO_EMBED],
+            rank=7,
+        ),
+        _calls_ev(
+            [API_INDEX, TASK_INDEX, SVC_INDEX, SVC_LOCKED, INDEX_FILE, QDRANT_UPSERT],
+            rank=8,
+        ),
+        _calls_ev([DUAL_MODE_EMBED, TEI_EMBED], rank=9),
+    ]
+    index_source_one = _ctx_item(INDEX_FILE, "def index_file(): return None").model_copy(
+        update={"start_line": 10, "end_line": 20}
+    )
+    index_source_two = _ctx_item(INDEX_FILE, "def index_file(): return None").model_copy(
+        update={"start_line": 22, "end_line": 30}
+    )
+    retrieval = HybridRetrievalResponse(
+        repository_id=repository_id(REPO_URL),
+        query_id="q-flow-only",
+        items=[
+            index_source_one,
+            index_source_two,
+            _ctx_item(workspace_fn, "def resolve_repository_workspace(): pass"),
+            _ctx_item(task_history_fn, "def record_submitted(): pass"),
+        ],
+        graph_evidence=graph_evidence,
+        truncated=False,
+    )
+    llm_calls: list[None] = []
+
+    body = _post_ask(
+        retrieval,
+        "This unconstrained answer should not be used.",
+        llm_calls,
+        question=FLOW_ONLY_QUESTION,
+    )
+    answer = body["answer"]
+
+    assert llm_calls == []
+    assert "**Verified execution path**" in answer
+    assert "**Implementation details**" not in answer
+    assert "**C. IMPLEMENTATION DETAILS**" not in answer
+    assert "**Evidence limitations**" in answer
+    assert "does not verify its transition to concrete" in answer
+    assert f"`{API_INDEX}` -> `{TASK_INDEX}`" in answer
+    assert f"`{INDEX_FILE}` -> `{PROTO_EMBED}` (protocol)" in answer
+    assert f"`{INDEX_FILE}` -> `{QDRANT_UPSERT}`" in answer
+    assert f"`{TASK_INDEX}` -> `{task_history_fn}`" in answer
+    assert f"`{task_history_fn}` -> `{SVC_LOCKED}`" in answer
+
+    main_path = answer.split(
+        "**Other verified outgoing calls (execution order not established)**", 1
+    )[0]
+    assert workspace_fn not in main_path
+    assert f"`{API_INDEX}` -> `{workspace_fn}`" in answer
+
+    source_ids = {source["entity_id"] for source in body["sources"] if source["entity_id"]}
+    assert workspace_fn not in source_ids
+    assert task_history_fn not in source_ids
+    index_sources = [
+        source
+        for source in body["sources"]
+        if source["entity_id"] == INDEX_FILE
+        and (source["start_line"], source["end_line"]) in {(1, 20), (22, 30)}
+    ]
+    assert {(source["start_line"], source["end_line"]) for source in index_sources} == {
+        (1, 20),
+        (22, 30),
+    }
+    for source in index_sources:
+        assert {"qdrant", "neo4j"} <= set(source["origins"])
+        assert any(
+            provenance["origin"] == "qdrant" and provenance["rank"] == 1
+            for provenance in source["provenance"]
+        )
+        assert any(
+            provenance["origin"] == "neo4j" and provenance["rank"] == 6
+            for provenance in source["provenance"]
+        )
+
+
+def test_flow_only_validation_fallback_omits_implementation_details():
+    graph_evidence = [
+        _calls_ev([API_INDEX, TASK_INDEX], rank=1),
+        _calls_ev(
+            [API_INDEX, TASK_INDEX, SVC_INDEX, SVC_LOCKED, INDEX_FILE, PROTO_EMBED],
+            rank=2,
+        ),
+    ]
+    fallback = format_concise_execution_flow_fallback(
+        FLOW_ONLY_QUESTION,
+        graph_evidence,
+        [_ctx_item(TEI_EMBED, "client.post('/embed', json=payload)")],
+    )
+
+    assert "**C. IMPLEMENTATION DETAILS**" not in fallback
+    assert "**Implementation details**" not in fallback
+    assert "**Evidence limitations**" in fallback
+    assert "not directly to `TEIEmbeddingProvider::embed_texts`" in fallback
 
 
 def test_strip_duplicate_headings_removes_repeated_sequence_and_stage_sections():
@@ -613,8 +818,14 @@ def test_semantic_indexing_filters_noise_neo4j_evidence_and_preserves_provenance
     # Qdrant implementation evidence & provenance fields remain intact
     by_entity = {s["entity_id"]: s for s in sources if s["entity_id"]}
     assert by_entity[TEI_EMBED]["origins"] == ["qdrant"]
-    assert by_entity[BUILD_PROVIDER]["origins"] == ["qdrant"]
-    assert by_entity[QDRANT_UPSERT]["origins"] == ["qdrant"]
+    build_provider_sources = [
+        source for source in sources if source["entity_id"] == BUILD_PROVIDER
+    ]
+    assert any("qdrant" in source["origins"] for source in build_provider_sources)
+    assert any("neo4j" in source["origins"] for source in build_provider_sources)
+    upsert_sources = [source for source in sources if source["entity_id"] == QDRANT_UPSERT]
+    assert any("qdrant" in source["origins"] for source in upsert_sources)
+    assert any("neo4j" in source["origins"] for source in upsert_sources)
     assert by_entity[API_INDEX]["origins"] == ["neo4j"]
 
 
@@ -665,6 +876,27 @@ def test_semantic_indexing_filter_returns_empty_when_all_paths_are_noise():
         noise_only, "Explain semantic indexing stale file cleanup and deletion"
     )
     assert [ev.entity_id for ev in kept_cleanup] == [del_missing]
+
+
+def test_semantic_indexing_filter_keeps_production_path_through_noise_intermediate():
+    from app.core.retrieval.filtering import filter_semantic_indexing_noise_evidence
+
+    task_history = "app/core/task_history.py::TaskHistoryRepository::record_progress"
+    production_endpoint = SVC_LOCKED
+    evidence = _calls_ev(
+        [API_INDEX, TASK_INDEX, task_history, production_endpoint],
+        rank=4,
+    )
+
+    kept = filter_semantic_indexing_noise_evidence([evidence], SEMANTIC_QUESTION)
+
+    assert kept == [evidence]
+    assert kept[0].path.entity_ids == [
+        API_INDEX,
+        TASK_INDEX,
+        task_history,
+        production_endpoint,
+    ]
 
 
 def test_semantic_indexing_report_separates_connected_path_branches_and_snippets():
@@ -986,7 +1218,12 @@ def test_summarize_chunk_source_file_describes_actual_chunking_code_and_uses_asc
     assert "\u00e2" not in fallback
 
 
-def _run_impl_retrieval(all_hits: list[VectorHit], max_context_chars: int = 10000) -> HybridRetrievalResponse:
+def _run_impl_retrieval(
+    all_hits: list[VectorHit],
+    max_context_chars: int = 10000,
+    top_k: int = 6,
+    query: str = SEMANTIC_QUESTION,
+) -> HybridRetrievalResponse:
     graph_evidence = [
         _calls_ev([API_INDEX, TASK_INDEX], rank=1),
         _calls_ev([API_INDEX, TASK_INDEX, SVC_INDEX], rank=2),
@@ -1017,7 +1254,13 @@ def _run_impl_retrieval(all_hits: list[VectorHit], max_context_chars: int = 1000
             return graph_evidence
 
     svc = HybridRetrievalService(_FakeEmbedding(), _FakeVectorStore(), _FakeGraph())
-    return svc.search(REPO_URL, SEMANTIC_QUESTION, top_k=6, graph_depth=4, max_context_chars=max_context_chars)
+    return svc.search(
+        REPO_URL,
+        query,
+        top_k=top_k,
+        graph_depth=4,
+        max_context_chars=max_context_chars,
+    )
 
 
 def test_fair_allocation_prevents_large_first_chunk_from_starving_later_chunks():
@@ -1032,7 +1275,7 @@ def test_fair_allocation_prevents_large_first_chunk_from_starving_later_chunks()
         _hit(chunks_for_text, "G" * 800),
     ]
 
-    result = _run_impl_retrieval(all_hits, max_context_chars=10000)
+    result = _run_impl_retrieval(all_hits, max_context_chars=10000, top_k=10)
 
     assert len(result.items) == 7
     assert sum(len(item.text) for item in result.items) == 10000
@@ -1049,6 +1292,16 @@ def test_fair_allocation_prevents_large_first_chunk_from_starving_later_chunks()
     assert by_id[BUILD_PROVIDER].content_truncated is True
 
 
+def test_context_budget_allocator_handles_empty_zero_negative_and_tiny_budgets():
+    allocate = HybridRetrievalService._allocate_context_budgets
+
+    assert allocate([], 10) == []
+    assert allocate([2, 4], 0) == [0, 0]
+    assert allocate([2, 4], -5) == [0, 0]
+    assert allocate([5, 5, 5], 1) == [1, 0, 0]
+    assert allocate([2, 4], 20) == [2, 4]
+
+
 def test_fair_allocation_distributes_budget_across_seven_implementation_chunks():
     chunks_for_text = "app/core/chunking/service.py::CodeChunker::_chunks_for_text"
     ordered_ids = [
@@ -1062,7 +1315,7 @@ def test_fair_allocation_distributes_budget_across_seven_implementation_chunks()
     ]
     all_hits = [_hit(eid, f"{chr(65 + idx)}" * 2000) for idx, eid in enumerate(ordered_ids)]
 
-    result = _run_impl_retrieval(all_hits, max_context_chars=10000)
+    result = _run_impl_retrieval(all_hits, max_context_chars=10000, top_k=7)
 
     assert len(result.items) == 7
     assert [item.entity_id for item in result.items] == ordered_ids
@@ -1088,7 +1341,7 @@ def test_fair_allocation_all_chunks_fit_preserves_existing_untruncated_behavior(
     texts = {eid: f"def fn_{idx}():\n    return {idx}\n" + ("# ok\n" * 10) for idx, eid in enumerate(ordered_ids)}
     all_hits = [_hit(eid, texts[eid]) for eid in ordered_ids]
 
-    result = _run_impl_retrieval(all_hits, max_context_chars=10000)
+    result = _run_impl_retrieval(all_hits, max_context_chars=10000, top_k=7)
 
     assert len(result.items) == 7
     assert [item.entity_id for item in result.items] == ordered_ids
@@ -1111,7 +1364,7 @@ def test_fair_allocation_mixed_sizes_never_exceeds_budget_and_flags_accurately()
         _hit(chunks_for_text, "G" * 3000),
     ]
 
-    result = _run_impl_retrieval(all_hits, max_context_chars=10000)
+    result = _run_impl_retrieval(all_hits, max_context_chars=10000, top_k=7)
 
     assert len(result.items) == 7
     assert sum(len(item.text) for item in result.items) <= 10000
@@ -1163,7 +1416,7 @@ def test_two_tier_allocation_prioritizes_seven_core_chunks_with_live_sizes():
         _hit(SVC_LOCKED, _pad_to("def _index_repository_locked():\n", 1799)),
     ]
 
-    result = _run_impl_retrieval(all_hits, max_context_chars=10000)
+    result = _run_impl_retrieval(all_hits, max_context_chars=10000, top_k=7)
 
     assert len(result.items) == 7
     assert sum(len(item.text) for item in result.items) == 10000
@@ -1218,7 +1471,7 @@ def test_two_tier_allocation_gives_remaining_budget_to_supplemental_chunks():
         _hit(SVC_LOCKED, "J" * 300),
     ]
 
-    result = _run_impl_retrieval(all_hits, max_context_chars=10000)
+    result = _run_impl_retrieval(all_hits, max_context_chars=10000, top_k=10)
 
     assert len(result.items) == 10
     assert sum(len(item.text) for item in result.items) == 4100
@@ -1287,7 +1540,7 @@ def test_upsert_continuation_chunk_merged_and_rebalanced_within_budget():
         _chunk_hit(SVC_LOCKED, 58, 103, _pad_to("def _index_repository_locked():\n", 1799)),
     ]
 
-    result = _run_impl_retrieval(all_hits, max_context_chars=10000)
+    result = _run_impl_retrieval(all_hits, max_context_chars=10000, top_k=10)
 
     assert len(result.items) == 7
     assert sum(len(item.text) for item in result.items) == 10000
@@ -1315,6 +1568,51 @@ def test_upsert_continuation_chunk_merged_and_rebalanced_within_budget():
     assert upsert_item.text.count("self.client.upsert(") == 1
     assert "models.PointStruct" in upsert_item.text
     assert "collection_name=self.collection_name, points=batch, wait=True" in upsert_item.text
+
+
+def test_upsert_continuations_merge_iteratively_without_gaps_or_crossing_entities():
+    other_upsert = "app/core/vectors/store.py::OtherVectorStore::upsert"
+
+    def _chunk_hit(entity_id: str, start: int, end: int, text: str) -> VectorHit:
+        file_path, _, rest = entity_id.partition("::")
+        return VectorHit(
+            point_id=f"{entity_id}:{start}",
+            score=0.5,
+            payload={
+                "repository_id": repository_id(REPO_URL),
+                "file_path": file_path,
+                "entity_id": entity_id,
+                "entity_name": rest.rsplit("::", 1)[-1],
+                "entity_type": "method",
+                "language": "python",
+                "start_line": start,
+                "end_line": end,
+                "text": text,
+            },
+        )
+
+    all_hits = [
+        _chunk_hit(QDRANT_UPSERT, 100, 110, "def upsert():\nA\n"),
+        _chunk_hit(QDRANT_UPSERT, 109, 115, "A\nB\n"),
+        _chunk_hit(QDRANT_UPSERT, 115, 120, "B\nC\n"),
+        _chunk_hit(QDRANT_UPSERT, 122, 126, "GAP\n"),
+        _chunk_hit(other_upsert, 120, 125, "OTHER ENTITY\n"),
+    ]
+
+    result = _run_impl_retrieval(all_hits, top_k=10)
+
+    qdrant_upserts = [item for item in result.items if item.entity_id == QDRANT_UPSERT]
+    assert len(qdrant_upserts) == 2
+    merged = next(item for item in qdrant_upserts if item.start_line == 100)
+    gap_chunk = next(item for item in qdrant_upserts if item.start_line == 122)
+    assert merged.end_line == 120
+    assert "C" in merged.text
+    assert "GAP" not in merged.text
+    assert (gap_chunk.start_line, gap_chunk.end_line) == (122, 126)
+
+    other_item = next(item for item in result.items if item.entity_id == other_upsert)
+    assert (other_item.start_line, other_item.end_line) == (120, 125)
+    assert other_item.text == "OTHER ENTITY\n"
 
 
 def test_semantic_indexing_prompt_and_format_enforce_concise_grounded_execution_sequence():

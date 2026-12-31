@@ -19,7 +19,7 @@ _CALL_CHAIN_PATTERNS = (
     re.compile(r"->"),
     re.compile(
         r"\b(?:call[\s_-]*chain|call[\s_-]*graph|call[\s_-]*flow|"
-        r"execution[\s_-]*(?:path|flow|trace)|"
+        r"execution[\s_-]*(?:path|flow|trace|sequence)|"
         r"(?:indexing|ingestion|pipeline)[\s_-]+flow|"
         r"trace\b|walk\s+through|step\s+by\s+step|what\s+does\b[\s\S]{0,40}\bcall\b|"
         r"how\s+does\b[\s\S]{0,60}\b(?:call|reach)\b|"
@@ -159,7 +159,7 @@ _UNRELATED_INDEXING_PATH_SEGMENTS = (
 
 _SEMANTIC_INDEXING_QUERY_RE = re.compile(
     r"\b(?:semantic[\s_-]*index(?:ing|er|ed)?|semanticindexer|"
-    r"index_repository(?:_task)?|/repos/index|"
+    r"index_repository(?:_task)?|/repos/index|tei|"
     r"embed(?:ding|dings|_texts)?|qdrant|vector[\s_-]*store|"
     r"upsert(?:_chunks)?|chunk(?:ing|er)?)\b",
     re.I,
@@ -539,6 +539,156 @@ _FRONTEND_CONFIG_NAMES = frozenset(
         "tailwind.config.ts",
     }
 )
+
+
+_IMPLEMENTATION_DETAIL_QUERY_RE = re.compile(
+    r"\b(?:embed(?:ded|ding|dings|_texts)?|upsert(?:_chunks)?|"
+    r"persist(?:ed|ence|ing)?|normalize(?:d|s|ation)?|"
+    r"point\s+struct(?:ure)?|payload(?:\s+(?:schema|fields?))?|"
+    r"chunk(?:s|ed|ing|er)?|batch(?:ing|es)?|"
+    r"create(?:d|s|ing)?\s+(?:the\s+)?collection|collection\s+(?:creation|setup)|"
+    r"ensure_collection|format_chunk_for_embedding)\b",
+    re.I,
+)
+
+_IMPLEMENTATION_DETAIL_INTENT_RE = re.compile(
+    r"\b(?:implement(?:ation|ed|ing)?|source\s+code|code[\s-]*level|"
+    r"internals?|mechanism|"
+    r"how\b[\s\S]{0,100}\b(?:embed(?:ded|ding|_texts)?|"
+    r"persist(?:ed|ence|ing)?|upsert(?:_chunks)?|normalize(?:d|s|ation)?|"
+    r"chunk(?:s|ed|ing|er)?|batch(?:ing|es)?|create(?:d|s|ing)?\s+the\s+collection)\b)",
+    re.I,
+)
+
+_EMBEDDING_CONCEPT_RE = re.compile(
+    r"\b(?:embed(?:ded|ding|dings|_texts)?|tei|provider|normalize|bge[\s_-]*m3)\b",
+    re.I,
+)
+_INDEXING_CONCEPT_RE = re.compile(
+    r"\b(?:semantic[\s_-]*index(?:ing|er)?|index(?:ing|er)?|chunk(?:s|ed|ing|er)?|parse|parsing)\b",
+    re.I,
+)
+_VECTOR_STORE_CONCEPT_RE = re.compile(
+    r"\b(?:qdrant|upsert(?:_chunks)?|persist(?:ed|ence|ing)?|vector[\s_-]*store|"
+    r"point(?:s|\s+struct)?|payload|collection|store|storage)\b",
+    re.I,
+)
+
+
+def is_implementation_detail_query(query: str) -> bool:
+    """Return True for concrete mechanisms, not technology or pipeline names alone."""
+    if _IMPLEMENTATION_DETAIL_INTENT_RE.search(query):
+        return True
+    if is_call_chain_query(query):
+        return False
+    return bool(_IMPLEMENTATION_DETAIL_QUERY_RE.search(query))
+
+
+def is_semantic_indexing_query(query: str) -> bool:
+    """Return whether a query explicitly concerns semantic-indexing components."""
+    return bool(_SEMANTIC_INDEXING_QUERY_RE.search(_strip_exclusion_clauses(query)))
+
+
+def extract_implementation_lookup_symbols(query: str) -> list[str]:
+    """Map technical implementation concepts in a query to candidate symbol names for exact lookup."""
+    symbols: list[str] = []
+    if _EMBEDDING_CONCEPT_RE.search(query):
+        symbols.extend(
+            [
+                "_build_embedding_provider",
+                "TEIEmbeddingProvider",
+                "DualModeEmbeddingProvider",
+                "embed_texts",
+                "normalize_vector",
+                "format_chunk_for_embedding",
+            ]
+        )
+    if _INDEXING_CONCEPT_RE.search(query):
+        symbols.extend(
+            [
+                "SemanticIndexer",
+                "index_file",
+                "chunk_source_file",
+                "_chunks_for_text",
+                "_index_repository_locked",
+            ]
+        )
+    if _VECTOR_STORE_CONCEPT_RE.search(query):
+        symbols.extend(
+            [
+                "QdrantVectorStore",
+                "upsert",
+                "ensure_collection",
+            ]
+        )
+    return list(dict.fromkeys(symbols))
+
+
+_RETRY_FAILURE_QUERY_RE = re.compile(
+    r"\b(?:retr(?:y|ies|yable|ying)|fail(?:ed|ure|ures|ing)?|error(?:s)?|exception(?:s)?|"
+    r"task[\s_-]*history|observability|lifecycle|status|progress|history)\b",
+    re.I,
+)
+_CLEANUP_QUERY_RE = re.compile(
+    r"\b(?:clean[\s_-]*up|delet(?:e|es|ed|ing|ion)|stale|missing[\s_-]*files|"
+    r"remov(?:e|es|ed|ing|al)|maintenance|reconcil(?:e|ed|ing|iation))\b",
+    re.I,
+)
+_SEMANTIC_TASK_HISTORY_PATH_SEGMENT = "/core/task_history.py"
+_SEMANTIC_RETRY_WORKER_SYMBOLS = frozenset(
+    {
+        "_is_retryable_index_error",
+        "_record_retry_or_failure",
+        "_task_error_message",
+    }
+)
+_SEMANTIC_CLEANUP_STORE_SYMBOLS = frozenset(
+    {
+        "delete_missing_files",
+        "delete_file",
+        "delete_stale_file_revision",
+        "list_repository_files",
+        "_delete",
+        "_delete_filter",
+        "_models",
+    }
+)
+
+
+def is_semantic_indexing_noise_entity(path: str | None, query: str) -> bool:
+    """Return True for task-history, retry/failure, or Qdrant cleanup helpers unless requested."""
+    if not path:
+        return False
+    raw = str(path).replace("\\", "/").strip()
+    file_part, sep, symbol_part = raw.partition("::")
+    norm_file = "/" + file_part.strip().lstrip("./").casefold()
+    symbol_tail = symbol_part.rsplit("::", 1)[-1].strip().casefold() if sep else ""
+
+    if not _RETRY_FAILURE_QUERY_RE.search(query):
+        if _SEMANTIC_TASK_HISTORY_PATH_SEGMENT in norm_file:
+            return True
+        if norm_file.endswith("/workers/tasks.py") and symbol_tail in _SEMANTIC_RETRY_WORKER_SYMBOLS:
+            return True
+
+    if not _CLEANUP_QUERY_RE.search(query):
+        if "/core/vectors/store.py" in norm_file and symbol_tail in _SEMANTIC_CLEANUP_STORE_SYMBOLS:
+            return True
+
+    return False
+
+
+def filter_semantic_indexing_noise_evidence(
+    evidence: Iterable[GraphEvidence],
+    query: str,
+) -> list[GraphEvidence]:
+    """Exclude noise endpoints without discarding production paths through them."""
+    return [
+        item
+        for item in evidence
+        if not is_semantic_indexing_noise_entity(
+            item.entity_id or _readme_evidence_path(item), query
+        )
+    ]
 
 
 def is_frontend_query(query: str) -> bool:

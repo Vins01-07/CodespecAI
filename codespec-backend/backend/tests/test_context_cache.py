@@ -66,29 +66,35 @@ def _empty_response(repo_id: str, query_id: str) -> HybridRetrievalResponse:
     )
 
 
-def test_key_version_is_v10_and_old_entries_are_not_reused():
+def test_key_version_is_v13_and_old_entries_are_not_reused():
     redis = ScanFakeRedis()
     cache = RedisContextCache(enabled=True, client=redis)
     repo_id = repository_id("https://github.com/RajDalvi08/Truthlens.git")
     query = "Who directly and indirectly calls analyze_bias?"
 
-    assert RedisContextCache.KEY_VERSION == "v10"
-    v10_key = cache.generate_key(
+    assert RedisContextCache.KEY_VERSION == "v13"
+    v13_key = cache.generate_key(
         repo_id, query, top_k=6, graph_depth=2, max_context_chars=12000
     )
-    assert ":v10:" in v10_key
+    assert ":v13:" in v13_key
 
-    v9_key = v10_key.replace(":v10:", ":v9:")
-    v8_key = v10_key.replace(":v10:", ":v8:")
-    v7_key = v10_key.replace(":v10:", ":v7:")
-    v2_key = v10_key.replace(":v10:", ":v2:")
+    v12_key = v13_key.replace(":v13:", ":v12:")
+    v11_key = v13_key.replace(":v13:", ":v11:")
+    v10_key = v13_key.replace(":v13:", ":v10:")
+    v9_key = v13_key.replace(":v13:", ":v9:")
+    v8_key = v13_key.replace(":v13:", ":v8:")
+    v7_key = v13_key.replace(":v13:", ":v7:")
+    v2_key = v13_key.replace(":v13:", ":v2:")
+    redis.data[v12_key] = _empty_response(repo_id, "stale-v12").model_dump_json()
+    redis.data[v11_key] = _empty_response(repo_id, "stale-v11").model_dump_json()
+    redis.data[v10_key] = _empty_response(repo_id, "stale-v10").model_dump_json()
     redis.data[v9_key] = _empty_response(repo_id, "stale-v9").model_dump_json()
     redis.data[v8_key] = _empty_response(repo_id, "stale-v8").model_dump_json()
     redis.data[v7_key] = _empty_response(repo_id, "stale-v7").model_dump_json()
     redis.data[v2_key] = _empty_response(repo_id, "stale-v2").model_dump_json()
 
-    # Lookup for v10 key must miss rather than returning stale v9/v8/v7/v2 data
-    assert cache.get(v10_key, query=query) is None
+    # Lookup for v13 key must miss rather than returning stale v12/v11/v10/v9/v8/v7/v2 data
+    assert cache.get(v13_key, query=query) is None
 
 
 def test_cache_keys_distinguish_repo_query_and_parameters():

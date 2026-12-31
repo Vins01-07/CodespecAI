@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -8,11 +10,23 @@ class ChatAskRequest(BaseModel):
     graph_depth: int = Field(default=1, ge=0, le=4)
 
 
+class ChatSourceProvenance(BaseModel):
+    origin: Literal["qdrant", "neo4j"]
+    entity_id: str | None = None
+    score: float | None = None
+    rank: int | None = None
+
+
 class ChatSource(BaseModel):
     file_path: str
     symbols: list[str] = Field(default_factory=list)
     start_line: int | None = None
     end_line: int | None = None
+    origins: list[Literal["qdrant", "neo4j"]] = Field(default_factory=list)
+    entity_id: str | None = None
+    score: float | None = None
+    rank: int | None = None
+    provenance: list[ChatSourceProvenance] = Field(default_factory=list)
 
 
 class ChatRetrievalSummary(BaseModel):

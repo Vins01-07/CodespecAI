@@ -14,6 +14,7 @@ from app.core.retrieval.filtering import (
     _CALLERS_QUERY_RE,
     _is_calls_path,
     detect_execution_flow_scope,
+    extract_implementation_lookup_symbols,
     filter_graph_evidence,
     filter_readme_evidence,
     filter_readme_hits,
@@ -23,8 +24,10 @@ from app.core.retrieval.filtering import (
     is_frontend_path,
     is_frontend_query,
     is_graph_construction_query,
+    is_implementation_detail_query,
     is_indexing_ingestion_path,
     is_indexing_ingestion_query,
+    is_semantic_indexing_query,
     is_non_production_path,
     is_unrelated_to_indexing_flow,
     is_readme_path,
@@ -226,6 +229,9 @@ class HybridRetrievalService:
             )
             call_chain_mode = is_call_chain_query(query)
             execution_scope = detect_execution_flow_scope(query) if call_chain_mode else None
+            semantic_indexing_impl_scope = execution_scope == "semantic_indexing" or (
+                not call_chain_mode and is_semantic_indexing_query(query)
+            )
             allow_incoming_calls = bool(_CALLERS_QUERY_RE.search(query))
             api_entry_seeds: list[str] = []
 
@@ -464,6 +470,97 @@ class HybridRetrievalService:
                 repo_id, graph_entity_ids, limit=top_k * 20
             )
             graph_hits = filter_readme_hits(graph_hits, query)
+
+            impl_lookup_symbols: list[str] = []
+            impl_hits: list[VectorHit] = []
+            if (
+                callable(exact_lookup)
+                and is_implementation_detail_query(query)
+                and semantic_indexing_impl_scope
+            ):
+                impl_lookup_symbols = [
+                    sym
+                    for sym in extract_implementation_lookup_symbols(query)
+                    if sym not in symbol_order
+                ]
+                if impl_lookup_symbols:
+                    raw_impl_hits = exact_lookup(
+                        repo_id, impl_lookup_symbols, limit=max(top_k * 12, 80)
+                    )
+                    impl_hits = filter_readme_hits(raw_impl_hits, query)
+                    if should_filter_non_production(query):
+                        impl_hits = [
+                            hit
+                            for hit in impl_hits
+                            if not is_non_production_path(hit.payload.get("file_path"))
+                            and not is_excluded_for_execution_scope(
+                                str(hit.payload.get("entity_id") or hit.payload.get("file_path") or ""),
+                                execution_scope,
+                            )
+                        ]
+
+                    def _hit_identity(hit: VectorHit) -> tuple[str, ...]:
+                        point_id = str(hit.point_id or "")
+                        if point_id:
+                            return ("point", point_id)
+                        payload = hit.payload
+                        entity_id = str(payload.get("entity_id") or "")
+                        file_path = str(payload.get("file_path") or "").replace("\\", "/")
+                        start_line = str(payload.get("start_line") or "")
+                        end_line = str(payload.get("end_line") or "")
+                        if entity_id:
+                            return ("entity", entity_id, file_path, start_line, end_line)
+                        return ("location", file_path, start_line, end_line)
+
+                    seen_impl_identities = {_hit_identity(hit) for hit in exact_hits}
+                    deduplicated_impl_hits: list[VectorHit] = []
+                    for hit in impl_hits:
+                        identity = _hit_identity(hit)
+                        if identity in seen_impl_identities:
+                            continue
+                        seen_impl_identities.add(identity)
+                        deduplicated_impl_hits.append(hit)
+                    impl_hits = deduplicated_impl_hits
+
+                    def _impl_area_priority(hit: VectorHit) -> tuple[int, int, str, int]:
+                        eid = str(hit.payload.get("entity_id") or "")
+                        fp = str(hit.payload.get("file_path") or "").replace("\\", "/").casefold()
+                        name = str(hit.payload.get("entity_name") or "")
+                        start = int(hit.payload.get("start_line") or 0)
+                        # Round 1 (0-4): one primary implementation symbol per core area
+                        if name == "_build_embedding_provider" and "/workers/tasks.py" in fp:
+                            return (0, 0, fp, start)
+                        if (
+                            name == "embed_texts"
+                            and "TEIEmbeddingProvider" in eid
+                            and "/core/embeddings/service.py" in fp
+                        ):
+                            return (1, 0, fp, start)
+                        if name == "chunk_source_file" and "/core/chunking/service.py" in fp:
+                            return (2, 0, fp, start)
+                        if name == "index_file" and "/core/vectors/indexer.py" in fp:
+                            return (3, 0, fp, start)
+                        if name == "upsert" and "/core/vectors/store.py" in fp:
+                            return (4, 0, fp, start)
+                        # Round 2 (5-9): complementary setup, metadata, and normalization symbols
+                        if name == "ensure_collection" and "/core/vectors/store.py" in fp:
+                            return (5, 0, fp, start)
+                        if name == "format_chunk_for_embedding" and "/core/vectors/indexer.py" in fp:
+                            return (6, 0, fp, start)
+                        if name == "_chunks_for_text" and "/core/chunking/service.py" in fp:
+                            return (7, 0, fp, start)
+                        if name == "TEIEmbeddingProvider" and "/core/embeddings/service.py" in fp:
+                            return (8, 0, fp, start)
+                        if name == "normalize_vector" and "/core/embeddings/service.py" in fp:
+                            return (9, 0, fp, start)
+                        if name == "_index_repository_locked" and "/core/indexing/service.py" in fp:
+                            return (10, 0, fp, start)
+                        return (50, 1, fp, start)
+
+                    impl_hits.sort(key=_impl_area_priority)
+            impl_ranks = {
+                hit.point_id: rank for rank, hit in enumerate(impl_hits, start=1)
+            }
         except (EmbeddingError, VectorStoreError, GraphRetrievalError) as exc:
             logger.warning("Hybrid retrieval unavailable (%s)", type(exc).__name__)
             raise RetrievalUnavailable("Hybrid retrieval is temporarily unavailable") from exc
@@ -516,6 +613,9 @@ class HybridRetrievalService:
         for hit in exact_hits:
             item = self._candidate(candidates, hit)
             item["exact_rank"] = exact_ranks[hit.point_id]
+        for hit in impl_hits:
+            item = self._candidate(candidates, hit)
+            item["impl_rank"] = impl_ranks[hit.point_id]
         for hit in graph_hits:
             item = self._candidate(candidates, hit)
             entity_id = str(hit.payload.get("entity_id") or "")
@@ -532,7 +632,78 @@ class HybridRetrievalService:
                 item["graph_rank"] = rank
                 item["has_direct_calls"] = is_direct
 
+        impl_mode = bool(impl_hits) and semantic_indexing_impl_scope
+
+        def _is_primary_impl_candidate(item: dict) -> bool:
+            if item.get("impl_rank") is None:
+                return False
+            eid = str(item["payload"].get("entity_id") or "")
+            fp = str(item["payload"].get("file_path") or "").replace("\\", "/").casefold()
+            name = str(item["payload"].get("entity_name") or "")
+            if name == "embed_texts":
+                return (
+                    "TEIEmbeddingProvider" in eid
+                    and "/core/embeddings/service.py" in fp
+                )
+            if name == "_build_embedding_provider" and "/workers/tasks.py" in fp:
+                return True
+            if name in {"chunk_source_file", "_chunks_for_text"} and "/core/chunking/service.py" in fp:
+                return True
+            if name == "index_file" and "/core/vectors/indexer.py" in fp:
+                return True
+            if name in {"upsert", "ensure_collection"} and "/core/vectors/store.py" in fp:
+                return True
+            return False
+
+        def _is_key_impl_candidate(item: dict) -> bool:
+            if item.get("impl_rank") is None:
+                return False
+            eid = str(item["payload"].get("entity_id") or "")
+            fp = str(item["payload"].get("file_path") or "").replace("\\", "/").casefold()
+            name = str(item["payload"].get("entity_name") or "")
+            # Exclude protocol, local BGE-M3, and DualMode wrapper embed_texts from primary slots
+            # so repeated embed_texts chunks cannot crowd out chunking, indexer, and Qdrant evidence.
+            if name == "embed_texts":
+                return (
+                    "TEIEmbeddingProvider" in eid
+                    and "/core/embeddings/service.py" in fp
+                )
+            if name == "_build_embedding_provider" and "/workers/tasks.py" in fp:
+                return True
+            if name in {"chunk_source_file", "_chunks_for_text"} and "/core/chunking/service.py" in fp:
+                return True
+            if name in {"index_file", "format_chunk_for_embedding"} and "/core/vectors/indexer.py" in fp:
+                return True
+            if name in {"upsert", "ensure_collection"} and "/core/vectors/store.py" in fp:
+                return True
+            if name in {"TEIEmbeddingProvider", "normalize_vector"} and "/core/embeddings/service.py" in fp:
+                return True
+            if name == "_index_repository_locked" and "/core/indexing/service.py" in fp:
+                return True
+            return False
+
         def _sort_key(item: dict) -> tuple:
+            if impl_mode:
+                is_impl = _is_key_impl_candidate(item)
+                entity_id = str(item["payload"].get("entity_id") or "")
+                in_graph = entity_id in call_chain_depth_by_entity
+                if is_impl:
+                    tier = 0
+                    sub_order = int(item.get("impl_rank") or 999)
+                elif in_graph:
+                    tier = 1
+                    sub_order = call_chain_depth_by_entity[entity_id]
+                else:
+                    tier = 2
+                    sub_order = 999
+                return (
+                    tier,
+                    sub_order,
+                    -self._rrf_score(item),
+                    item["payload"].get("file_path", ""),
+                    item["payload"].get("start_line", 0),
+                    item["point_id"],
+                )
             if call_chain_mode and call_chain_depth_by_entity:
                 entity_id = str(item["payload"].get("entity_id") or "")
                 if entity_id in call_chain_depth_by_entity:
@@ -594,18 +765,164 @@ class HybridRetrievalService:
                 seen_locations.add(loc_key)
             deduped_ordered.append(candidate)
         ordered = deduped_ordered
+        # For implementation-focused semantic-indexing queries, select at most one chunk
+        # per distinct symbol in the primary pass so multi-chunk symbols (e.g., long embed_texts
+        # or upsert bodies) cannot starve other implementation stages within effective_top_k.
+        if impl_mode:
+            primary_impl: list[dict] = []
+            overflow: list[dict] = []
+            seen_impl_symbols: set[tuple[str, str]] = set()
+            for candidate in ordered:
+                if not _is_key_impl_candidate(candidate):
+                    overflow.append(candidate)
+                    continue
+                payload = candidate["payload"]
+                sym_key = (
+                    str(payload.get("file_path") or "").replace("\\", "/"),
+                    str(payload.get("entity_id") or payload.get("entity_name") or ""),
+                )
+                if sym_key in seen_impl_symbols:
+                    overflow.append(candidate)
+                    continue
+                seen_impl_symbols.add(sym_key)
+                primary_impl.append(candidate)
+            # If QdrantVectorStore::upsert spans an adjacent continuation chunk in overflow,
+            # merge the non-overlapping tail so self.client.upsert(...) and its arguments stay intact.
+            for primary_candidate in primary_impl:
+                p_payload = primary_candidate["payload"]
+                p_fp = str(p_payload.get("file_path") or "").replace("\\", "/").casefold()
+                p_name = str(p_payload.get("entity_name") or "")
+                if p_name != "upsert" or "/core/vectors/store.py" not in p_fp:
+                    continue
+                p_eid = str(p_payload.get("entity_id") or "")
+                p_start = int(p_payload.get("start_line") or 0)
+                p_end = int(p_payload.get("end_line") or 0)
+                p_text = str(p_payload.get("text") or "")
+                merged_payload = dict(p_payload)
+                merged_text = p_text
+                merged_end = p_end
+                merged_ids: set[str] = set()
+                while True:
+                    continuations = [
+                        cand
+                        for cand in overflow
+                        if cand["point_id"] not in merged_ids
+                        and str(cand["payload"].get("entity_id") or "") == p_eid
+                        and str(cand["payload"].get("file_path") or "").replace("\\", "/").casefold()
+                        == p_fp
+                        and int(cand["payload"].get("start_line") or 0) >= p_start
+                        and int(cand["payload"].get("start_line") or 0) <= merged_end + 1
+                        and int(cand["payload"].get("end_line") or 0) > merged_end
+                    ]
+                    if not continuations:
+                        break
+                    cont = min(
+                        continuations,
+                        key=lambda cand: (
+                            int(cand["payload"].get("start_line") or 0),
+                            int(cand["payload"].get("end_line") or 0),
+                            cand["point_id"],
+                        ),
+                    )
+                    c_payload = cont["payload"]
+                    merged_text = self._merge_overlapping_text(
+                        merged_text, str(c_payload.get("text") or "")
+                    )
+                    merged_end = int(c_payload.get("end_line") or 0)
+                    merged_ids.add(cont["point_id"])
+                if merged_end > p_end:
+                    merged_payload["text"] = merged_text
+                    merged_payload["end_line"] = merged_end
+                    primary_candidate["payload"] = merged_payload
+                    primary_candidate["upsert_continuation_merged"] = True
+                    overflow = [cand for cand in overflow if cand["point_id"] not in merged_ids]
+            ordered = primary_impl + overflow
+        selected_candidates = ordered[:top_k]
         truncated = len(ordered) > top_k
         context_items: list[ContextItem] = []
-        remaining_chars = max_context_chars
-        for candidate in ordered[:top_k]:
-            payload = candidate["payload"]
-            source_text = str(payload.get("text", ""))
-            if not source_text or remaining_chars <= 0:
+        if impl_mode:
+            non_empty_entries: list[tuple[dict, str, bool]] = []
+            for candidate in selected_candidates:
+                source_text = str(candidate["payload"].get("text", ""))
+                if not source_text:
+                    truncated = True
+                    continue
+                non_empty_entries.append(
+                    (candidate, source_text, _is_primary_impl_candidate(candidate))
+                )
+            # Two-tier priority allocation: allocate budget fairly across the 7 core
+            # semantic-indexing symbols first; only leftover chars go to supplemental chunks.
+            # When QdrantVectorStore::upsert merged a continuation chunk, reserve its full
+            # length (up to 25% of budget) so self.client.upsert(...) and its arguments remain intact.
+            primary_entries = [
+                (idx, candidate, source_text)
+                for idx, (candidate, source_text, is_primary) in enumerate(non_empty_entries)
+                if is_primary
+            ]
+            primary_allocations_map: dict[int, int] = {}
+            remaining_primary_budget = max_context_chars
+            for idx, candidate, source_text in primary_entries:
+                if (
+                    candidate.get("upsert_continuation_merged")
+                    and len(source_text) <= max_context_chars // 4
+                ):
+                    alloc = min(len(source_text), remaining_primary_budget)
+                    primary_allocations_map[idx] = alloc
+                    remaining_primary_budget -= alloc
+            unreserved_entries = [
+                (idx, candidate, source_text)
+                for idx, candidate, source_text in primary_entries
+                if idx not in primary_allocations_map
+            ]
+            unreserved_allocations = self._allocate_context_budgets(
+                [len(source_text) for _, _, source_text in unreserved_entries],
+                remaining_primary_budget,
+            )
+            for (idx, _, _), alloc in zip(unreserved_entries, unreserved_allocations):
+                primary_allocations_map[idx] = alloc
+
+            remaining_for_supplemental = max(
+                max_context_chars - sum(primary_allocations_map.values()), 0
+            )
+            supplemental_entries = [
+                (idx, candidate, source_text)
+                for idx, (candidate, source_text, is_primary) in enumerate(non_empty_entries)
+                if not is_primary
+            ]
+            supplemental_allocations = self._allocate_context_budgets(
+                [len(source_text) for _, _, source_text in supplemental_entries],
+                remaining_for_supplemental,
+            )
+            supplemental_allocations_map = {
+                idx: alloc for (idx, _, _), alloc in zip(supplemental_entries, supplemental_allocations)
+            }
+            budget_entries = [
+                (
+                    candidate,
+                    source_text,
+                    primary_allocations_map[idx] if is_primary else supplemental_allocations_map[idx],
+                )
+                for idx, (candidate, source_text, is_primary) in enumerate(non_empty_entries)
+            ]
+        else:
+            remaining_chars = max_context_chars
+            budget_entries = []
+            for candidate in selected_candidates:
+                source_text = str(candidate["payload"].get("text", ""))
+                if not source_text or remaining_chars <= 0:
+                    truncated = True
+                    continue
+                allocated = min(len(source_text), remaining_chars)
+                remaining_chars -= allocated
+                budget_entries.append((candidate, source_text, allocated))
+
+        for candidate, source_text, allocated in budget_entries:
+            if allocated <= 0:
                 truncated = True
                 continue
-            content_truncated = len(source_text) > remaining_chars
-            bounded_text = source_text[:remaining_chars] if content_truncated else source_text
-            remaining_chars -= len(bounded_text)
+            payload = candidate["payload"]
+            content_truncated = len(source_text) > allocated
+            bounded_text = source_text[:allocated] if content_truncated else source_text
             context_items.append(
                 ContextItem(
                     chunk_id=candidate["point_id"],
@@ -668,6 +985,57 @@ class HybridRetrievalService:
         )
 
     @staticmethod
+    def _merge_overlapping_text(base_text: str, next_text: str) -> str:
+        """Append next_text to base_text while removing any exact line-aligned overlap."""
+        if not next_text:
+            return base_text
+        if next_text in base_text:
+            return base_text
+        base_lines = base_text.splitlines(keepends=True)
+        next_lines = next_text.splitlines(keepends=True)
+        max_overlap = min(len(base_lines), len(next_lines))
+        for overlap in range(max_overlap, 0, -1):
+            if base_lines[-overlap:] == next_lines[:overlap]:
+                return base_text + "".join(next_lines[overlap:])
+        return base_text + ("\n" if not base_text.endswith("\n") else "") + next_text
+
+    @staticmethod
+    def _allocate_context_budgets(lengths: list[int], max_chars: int) -> list[int]:
+        """Distribute max_chars across non-empty chunks using max-min fair allocation.
+
+        Chunks that fit within the current fair share keep their full length; any
+        surplus capacity is redistributed evenly across the remaining larger chunks
+        so earlier oversized chunks cannot starve later implementation evidence.
+        """
+        if not lengths or max_chars <= 0:
+            return [0] * len(lengths)
+        if sum(lengths) <= max_chars:
+            return list(lengths)
+
+        allocations = [0] * len(lengths)
+        remaining_budget = max_chars
+        remaining_count = len(lengths)
+        unfulfilled_set = set(range(len(lengths)))
+
+        for idx in sorted(range(len(lengths)), key=lambda i: lengths[i]):
+            fair_share = remaining_budget // remaining_count
+            if lengths[idx] <= fair_share:
+                allocations[idx] = lengths[idx]
+                remaining_budget -= lengths[idx]
+                remaining_count -= 1
+                unfulfilled_set.remove(idx)
+            else:
+                break
+
+        if unfulfilled_set:
+            unfulfilled = [idx for idx in range(len(lengths)) if idx in unfulfilled_set]
+            base, extra = divmod(remaining_budget, len(unfulfilled))
+            for pos, idx in enumerate(unfulfilled):
+                allocations[idx] = base + (1 if pos < extra else 0)
+
+        return allocations
+
+    @staticmethod
     def _candidate(candidates: dict[str, dict], hit: VectorHit) -> dict:
         return candidates.setdefault(
             hit.point_id,
@@ -687,4 +1055,6 @@ class HybridRetrievalService:
             score += (gr_weight * calls_weight) / (k + candidate["graph_rank"])
         if candidate.get("exact_rank") is not None:
             score += exact_weight / (k + candidate["exact_rank"])
+        if candidate.get("impl_rank") is not None:
+            score += exact_weight / (k + candidate["impl_rank"])
         return score

@@ -11,6 +11,7 @@ from app.core.retrieval.filtering import (
     filter_readme_evidence,
     is_call_chain_query,
     is_excluded_for_execution_scope,
+    is_implementation_detail_query,
     is_indexing_ingestion_query,
     is_non_production_path,
     is_unrelated_to_indexing_flow,
@@ -512,6 +513,10 @@ _CLEANUP_STORE_SYMBOLS = frozenset(
     }
 )
 _SETUP_STORE_SYMBOLS = frozenset({"ensure_collection", "_models"})
+_EXPLICIT_SEMANTIC_INDEXING_QUERY_RE = re.compile(
+    r"\bsemantic[\s_-]+index(?:ing|er)?\b",
+    re.IGNORECASE,
+)
 _SUPPORTING_WORKER_SYMBOLS = frozenset(
     {
         "_is_retryable_index_error",
@@ -525,9 +530,13 @@ def classify_semantic_indexing_path(path: RetrievalGraphPath) -> str:
     """Deterministically classify a verified semantic-indexing CALLS path."""
     if not path.entity_ids:
         return "core"
-    terminal = path.entity_ids[-1]
-    file_part = "/" + terminal.replace("\\", "/").split("::", 1)[0].strip().lstrip("./").casefold()
-    symbol = _short_symbol_name(terminal).casefold()
+    return classify_semantic_indexing_entity(path.entity_ids[-1])
+
+
+def classify_semantic_indexing_entity(entity_id: str) -> str:
+    """Classify a semantic-indexing graph entity for concise source presentation."""
+    file_part = "/" + entity_id.replace("\\", "/").split("::", 1)[0].strip().lstrip("./").casefold()
+    symbol = _short_symbol_name(entity_id).casefold()
 
     if "/core/vectors/store.py" in file_part and symbol in _CLEANUP_STORE_SYMBOLS:
         return "cleanup"
@@ -542,6 +551,17 @@ def classify_semantic_indexing_path(path: RetrievalGraphPath) -> str:
     if "/workers/tasks.py" in file_part and symbol in _SUPPORTING_WORKER_SYMBOLS:
         return "supporting"
     return "core"
+
+
+def is_semantic_indexing_flow_only_query(question: str) -> bool:
+    """Return whether a semantic-indexing query asks for flow without implementation details."""
+    return (
+        detect_execution_flow_scope(question) == "semantic_indexing"
+        and _EXPLICIT_SEMANTIC_INDEXING_QUERY_RE.search(question) is not None
+        and is_call_chain_query(question)
+        and not _CALLERS_QUERY_RE.search(question)
+        and not is_implementation_detail_query(question)
+    )
 
 
 def _format_semantic_indexing_categories(paths: list[RetrievalGraphPath]) -> str:
@@ -731,6 +751,7 @@ def format_semantic_indexing_execution_report(
     *,
     truncated: bool = False,
     source_truncated: bool = False,
+    include_implementation_details: bool = True,
 ) -> str:
     """Format connected CALLS edges, other outgoing calls, snippets, and evidence gaps."""
     matching_paths = _eligible_outgoing_calls_paths(question, graph_evidence)
@@ -854,40 +875,41 @@ def format_semantic_indexing_execution_report(
             suffix = f"{protocol_label} (disconnected from {disconnected_label})"
             lines.append(f"- `{src}` -> `{dst}`{suffix}")
 
-    # 3. Implementation details (each distinct Qdrant snippet explained ONCE).
-    impl_bullets: list[str] = []
-    seen_impl_keys: set[tuple[str, str]] = set()
-    for it in items:
-        norm_fp = it.file_path.replace("\\", "/").strip().lstrip("./")
-        sym = it.entity_name or it.entity_type or "chunk"
-        eid = it.entity_id or f"{norm_fp}::{sym}"
-        key = (norm_fp.casefold(), eid)
-        if key in seen_impl_keys:
-            continue
-        seen_impl_keys.add(key)
-        summary = _summarize_snippet_behavior(
-            it.text,
-            content_truncated=bool(getattr(it, "content_truncated", False)),
-        )
-        if not summary:
-            continue
-        in_calls = eid in calls_nodes or any(
-            node.endswith(f"::{sym}") and norm_fp.casefold() in node.replace("\\", "/").casefold()
-            for node in calls_nodes
-        )
-        if "TEIEmbeddingProvider::embed_texts" in eid and not has_concrete_tei_calls:
-            tag = " (snippet only; no verified CALLS edge)"
-        elif not in_calls:
-            tag = " (snippet only; no verified CALLS edge)"
-        else:
-            tag = ""
-        impl_bullets.append(
-            f"- `{it.file_path}:{it.start_line}-{it.end_line}` - `{sym}`{tag}: {summary}"
-        )
+    if include_implementation_details:
+        # 3. Implementation details (each distinct Qdrant snippet explained ONCE).
+        impl_bullets: list[str] = []
+        seen_impl_keys: set[tuple[str, str]] = set()
+        for it in items:
+            norm_fp = it.file_path.replace("\\", "/").strip().lstrip("./")
+            sym = it.entity_name or it.entity_type or "chunk"
+            eid = it.entity_id or f"{norm_fp}::{sym}"
+            key = (norm_fp.casefold(), eid)
+            if key in seen_impl_keys:
+                continue
+            seen_impl_keys.add(key)
+            summary = _summarize_snippet_behavior(
+                it.text,
+                content_truncated=bool(getattr(it, "content_truncated", False)),
+            )
+            if not summary:
+                continue
+            in_calls = eid in calls_nodes or any(
+                node.endswith(f"::{sym}") and norm_fp.casefold() in node.replace("\\", "/").casefold()
+                for node in calls_nodes
+            )
+            if "TEIEmbeddingProvider::embed_texts" in eid and not has_concrete_tei_calls:
+                tag = " (snippet only; no verified CALLS edge)"
+            elif not in_calls:
+                tag = " (snippet only; no verified CALLS edge)"
+            else:
+                tag = ""
+            impl_bullets.append(
+                f"- `{it.file_path}:{it.start_line}-{it.end_line}` - `{sym}`{tag}: {summary}"
+            )
 
-    if impl_bullets:
-        lines.extend(["", "**Implementation details**"])
-        lines.extend(impl_bullets)
+        if impl_bullets:
+            lines.extend(["", "**Implementation details**"])
+            lines.extend(impl_bullets)
 
     # 4. Evidence limitations (omitted completely when there are no meaningful gaps).
     limitations: list[str] = []
@@ -1065,6 +1087,23 @@ def _eligible_outgoing_calls_paths(
             )
         ]
     return _collect_matching_calls_paths(eligible_evidence, "outgoing")
+
+
+def semantic_indexing_flow_source_entity_ids(
+    question: str,
+    graph_evidence: list[GraphEvidence],
+) -> set[str]:
+    """Return core entities on displayed CALLS edges for flow-only source lists."""
+    entities: set[str] = set()
+    for path in _eligible_outgoing_calls_paths(question, graph_evidence):
+        for i in range(len(path.entity_ids) - 1):
+            src, dst = path.entity_ids[i], path.entity_ids[i + 1]
+            if _is_low_level_semantic_helper(src) or _is_low_level_semantic_helper(dst):
+                continue
+            for entity_id in (src, dst):
+                if classify_semantic_indexing_entity(entity_id) == "core":
+                    entities.add(entity_id)
+    return entities
 
 
 def format_verified_execution_flow_explanation(
@@ -1405,8 +1444,9 @@ def format_concise_execution_flow_fallback(
         return ""
 
     primary_paths, _ = _split_disconnected_graph_builder_paths(matching_paths)
-    lines: list[str] = ["**C. IMPLEMENTATION DETAILS**"]
-    if source_items:
+    flow_only = is_semantic_indexing_flow_only_query(question)
+    lines: list[str] = [] if flow_only else ["**C. IMPLEMENTATION DETAILS**"]
+    if source_items and not flow_only:
         seen_entities: set[tuple[str, str]] = set()
         tei_lines: list[str] = []
         qdrant_lines: list[str] = []
@@ -1442,7 +1482,7 @@ def format_concise_execution_flow_fallback(
         lines.append(
             "- Note: Source snippets show retrieved implementation code only and do not establish caller relationships."
         )
-    else:
+    elif not flow_only:
         lines.append("- No source-code snippets were retrieved within the context limit.")
 
     limitations: list[str] = []
@@ -1476,7 +1516,11 @@ def format_concise_execution_flow_fallback(
             "No additional graph or source gaps were detected within the retrieved context."
         )
 
-    lines.extend(["", "**D. EVIDENCE LIMITATIONS**"])
+    lines.extend(
+        ["**Evidence limitations**"]
+        if flow_only
+        else ["", "**D. EVIDENCE LIMITATIONS**"]
+    )
     lines.extend(f"- {item}" for item in limitations)
     return "\n".join(lines)
 

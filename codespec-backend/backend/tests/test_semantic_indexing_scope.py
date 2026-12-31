@@ -396,7 +396,7 @@ def test_contaminated_cache_hit_is_filtered_by_execution_scope():
         graph_depth=4,
         max_context_chars=12000,
     )
-    assert ":v10:" in cache_key
+    assert ":v13:" in cache_key
     cache.set(cache_key, contaminated)
 
     service = HybridRetrievalService(
