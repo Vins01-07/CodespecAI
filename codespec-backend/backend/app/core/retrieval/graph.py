@@ -79,6 +79,79 @@ class Neo4jGraphRetriever:
             )
         )
 
+    def find_component_function_ids(
+        self, repo_url: str, component_name: str
+    ) -> list[str]:
+        """Return a uniquely resolved component and its repository/file-scoped nested functions."""
+        resolve_query = """
+            MATCH (component:Function {repo_url: $repo_url, name: $component_name})
+            WHERE component.id IS NOT NULL
+              AND component.file_path IS NOT NULL
+              AND component.id = component.file_path + '::' + component.name
+            RETURN component.id AS component_id,
+                   component.name AS component_name,
+                   component.file_path AS file_path
+            ORDER BY component.file_path, component.id
+            LIMIT $limit
+        """
+        members_query = """
+            MATCH (component:Function {
+                repo_url: $repo_url,
+                id: $component_id,
+                name: $component_name,
+                file_path: $file_path
+            })
+            MATCH (member:Function {
+                repo_url: $repo_url,
+                file_path: $file_path
+            })
+            WHERE member.id = $component_id
+               OR member.parent_function = $component_name
+               OR (
+                    member.parent_function IS NULL
+                    AND member.id STARTS WITH ($component_id + '::')
+               )
+            RETURN member.id AS entity_id
+            ORDER BY member.line_start, member.id
+        """
+        try:
+            with self._session_factory() as session:
+                components = list(
+                    session.run(
+                        resolve_query,
+                        repo_url=repo_url,
+                        component_name=component_name,
+                        limit=2,
+                    )
+                )
+                if len(components) != 1:
+                    return []
+                component = dict(components[0])
+                component_id = str(component.get("component_id") or "")
+                resolved_name = str(component.get("component_name") or "")
+                file_path = str(component.get("file_path") or "")
+                if not component_id or not resolved_name or not file_path:
+                    return []
+                members = list(
+                    session.run(
+                        members_query,
+                        repo_url=repo_url,
+                        component_id=component_id,
+                        component_name=resolved_name,
+                        file_path=file_path,
+                    )
+                )
+        except Exception as exc:
+            logger.warning("Graph component lookup failed (%s)", type(exc).__name__)
+            raise GraphRetrievalError("Graph component lookup failed") from exc
+        return list(
+            dict.fromkeys(
+                str(record.get("entity_id"))
+                for record in members
+                if record.get("entity_id")
+            )
+        )
+
     def expand(
         self,
         repo_url: str,
@@ -101,7 +174,7 @@ class Neo4jGraphRetriever:
         active_direction = direction if direction in {"outgoing", "incoming"} else None
         frontier = list(dict.fromkeys(entity_id for entity_id in seed_entity_ids if entity_id))
         seed_set = set(frontier)
-        visited = set(frontier)
+        scheduled_entities = set(frontier)
         paths: dict[str, tuple[list[str], list[str], list[str]]] = {
             entity_id: ([entity_id], [], []) for entity_id in frontier
         }
@@ -167,9 +240,8 @@ class Neo4jGraphRetriever:
                         if not entity_id or source_id not in paths:
                             continue
                         parent_entities, parent_relationships, parent_directions = paths[source_id]
-                        if entity_id in visited:
-                            if entity_id not in seed_set or entity_id in parent_entities:
-                                continue
+                        if entity_id in parent_entities:
+                            continue
                         entity_path = parent_entities + [entity_id]
                         relationships = parent_relationships + [str(values["rel_type"])]
                         directions = parent_directions + [edge_direction]
@@ -181,9 +253,9 @@ class Neo4jGraphRetriever:
                         if path_key in emitted_paths:
                             continue
                         emitted_paths.add(path_key)
-                        if entity_id not in seed_set:
+                        if entity_id not in seed_set and entity_id not in scheduled_entities:
                             paths[entity_id] = (entity_path, relationships, directions)
-                            visited.add(entity_id)
+                            scheduled_entities.add(entity_id)
                             next_frontier.append(entity_id)
                         evidence.append(
                             GraphEvidence(

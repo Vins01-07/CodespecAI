@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 from collections import defaultdict
 from uuid import uuid4
 
@@ -55,9 +56,54 @@ CALL_CHAIN_BROAD_MAX_SEEDS = 20
 CALL_CHAIN_BROAD_MIN_DEPTH = 3
 CALL_CHAIN_SEMANTIC_INDEXING_MIN_DEPTH = 6
 
+_COMPLETE_FLOW_REQUEST_RE = re.compile(
+    r"\b(?:complete|full|entire)\b|\b(?:all|every)\s+(?:the\s+)?"
+    r"(?:execution[\s_-]*flow|call[\s_-]*(?:flow|chain)|components?|"
+    r"functions?|callbacks?|handlers?|calls?)\b",
+    re.I,
+)
+_COMPONENT_FLOW_TARGET_RE = re.compile(
+    r"\b(?:execution[\s_-]*)?flow\s+(?:of|for)\s+(?:the\s+)?"
+    r"(?:`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))",
+    re.I,
+)
+_NAMED_COMPONENT_TARGET_RE = re.compile(
+    r"\bcomponent(?:\s+named)?\s+(?:`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))",
+    re.I,
+)
+
 
 class RetrievalUnavailable(RuntimeError):
     """Raised when semantic or structural retrieval cannot be completed."""
+
+
+def _complete_component_flow_name(query: str) -> str | None:
+    if not _COMPLETE_FLOW_REQUEST_RE.search(query) or not is_call_chain_query(query):
+        return None
+
+    flow_target = _COMPONENT_FLOW_TARGET_RE.search(query)
+    if flow_target:
+        quoted_name, unquoted_name = flow_target.groups()
+        if quoted_name and (
+            quoted_name[0].isupper() or re.search(r"\bcomponent\b", query, re.I)
+        ):
+            return quoted_name
+        if unquoted_name and (
+            unquoted_name[0].isupper()
+            or (
+                unquoted_name.casefold() != "component"
+                and re.search(r"\bcomponent\b", query, re.I)
+            )
+        ):
+            return unquoted_name
+
+    component_target = _NAMED_COMPONENT_TARGET_RE.search(query)
+    if component_target:
+        quoted_name, unquoted_name = component_target.groups()
+        name = quoted_name or unquoted_name
+        if name and name.casefold() not in {"execution", "flow", "calls", "chain"}:
+            return name
+    return None
 
 
 class HybridRetrievalService:
@@ -229,6 +275,9 @@ class HybridRetrievalService:
             )
             call_chain_mode = is_call_chain_query(query)
             execution_scope = detect_execution_flow_scope(query) if call_chain_mode else None
+            component_flow_name = (
+                _complete_component_flow_name(query) if call_chain_mode else None
+            )
             semantic_indexing_impl_scope = execution_scope == "semantic_indexing" or (
                 not call_chain_mode and is_semantic_indexing_query(query)
             )
@@ -358,6 +407,14 @@ class HybridRetrievalService:
                     if fe_seeds:
                         seed_ids = fe_seeds
 
+            if component_flow_name:
+                component_lookup = getattr(
+                    self.graph_retriever, "find_component_function_ids", None
+                )
+                if callable(component_lookup):
+                    component_seed_ids = component_lookup(repo_url, component_flow_name)
+                    seed_ids = list(dict.fromkeys(component_seed_ids))
+
             if graph_depth > 0 and call_chain_mode:
                 if execution_scope == "semantic_indexing" and not allow_incoming_calls:
                     min_depth = CALL_CHAIN_SEMANTIC_INDEXING_MIN_DEPTH
@@ -374,6 +431,9 @@ class HybridRetrievalService:
                 else top_k * 10
             )
             expand_kwargs: dict[str, object] = {}
+            if call_chain_mode:
+                # Stable seed order prevents retrieval ranking ties from changing graph traversal.
+                seed_ids = sorted(set(seed_ids))
             if call_chain_mode and self._expand_accepts_param("relationship_types"):
                 expand_kwargs["relationship_types"] = ("CALLS",)
             if call_chain_mode and self._expand_accepts_param("direction"):
