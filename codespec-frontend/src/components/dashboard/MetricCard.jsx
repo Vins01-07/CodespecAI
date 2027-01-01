@@ -1,150 +1,48 @@
-import {
-    Files,
-    Server,
-    Boxes,
-    Code2,
-    Package,
-} from "lucide-react";
+import { Files, Server, Boxes, Code2, Package } from "lucide-react";
 import Card from "../common/Card";
 
-// Mini Crimson Chart Visualizations matching img2
-function MetricMiniChart({ type }) {
-    if (type === "area") {
-        // Files: Smooth red glowing area wave
+function MetricMiniChart({ series = [] }) {
+    const hasData = Array.isArray(series) && series.length >= 2;
+    if (!hasData) {
         return (
             <div className="mini-chart-wrap" aria-hidden="true">
                 <svg viewBox="0 0 140 45" preserveAspectRatio="none" className="mini-chart-svg">
-                    <defs>
-                        <linearGradient id="areaGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                            <stop offset="0%" stopColor="#FF3548" stopOpacity="0.4" />
-                            <stop offset="100%" stopColor="#E32636" stopOpacity="0.0" />
-                        </linearGradient>
-                    </defs>
-                    <path
-                        d="M 0,38 Q 20,32 40,36 T 80,22 T 110,26 T 140,8 L 140,45 L 0,45 Z"
-                        fill="url(#areaGrad)"
-                    />
-                    <path
-                        d="M 0,38 Q 20,32 40,36 T 80,22 T 110,26 T 140,8"
-                        fill="none"
-                        stroke="#FF3548"
-                        strokeWidth="1.8"
+                    <line
+                        x1="0"
+                        y1="36"
+                        x2="140"
+                        y2="36"
+                        stroke="rgba(255, 255, 255, 0.1)"
+                        strokeWidth="1.2"
+                        strokeDasharray="4 4"
                     />
                 </svg>
             </div>
         );
     }
 
-    if (type === "bar") {
-        // Services: Crimson vertical bar chart (histogram) with varying heights
-        const bars = [18, 24, 20, 32, 28, 42, 38];
-        return (
-            <div className="mini-chart-wrap" aria-hidden="true">
-                <svg viewBox="0 0 140 45" preserveAspectRatio="none" className="mini-chart-svg">
-                    <defs>
-                        <linearGradient id="barGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                            <stop offset="0%" stopColor="#FF3548" stopOpacity="0.8" />
-                            <stop offset="100%" stopColor="#800010" stopOpacity="0.3" />
-                        </linearGradient>
-                    </defs>
-                    {bars.map((height, i) => {
-                        const x = 30 + i * 15;
-                        const y = 45 - height;
-                        return (
-                            <rect
-                                key={i}
-                                x={x}
-                                y={y}
-                                width="9"
-                                height={height}
-                                rx="2"
-                                fill="url(#barGrad)"
-                            />
-                        );
-                    })}
-                </svg>
-            </div>
-        );
-    }
+    const maxVal = Math.max(...series, 1);
+    const stepX = 140 / (series.length - 1);
+    const points = series.map((v, i) => `${(i * stepX).toFixed(1)},${(38 - (v / maxVal) * 28).toFixed(1)}`);
+    const linePath = `M ${points.join(" L ")}`;
+    const areaPath = `${linePath} L 140,45 L 0,45 Z`;
 
-    if (type === "mountain") {
-        // APIs: Crimson ascending mountain wave
-        return (
-            <div className="mini-chart-wrap" aria-hidden="true">
-                <svg viewBox="0 0 140 45" preserveAspectRatio="none" className="mini-chart-svg">
-                    <defs>
-                        <linearGradient id="mountGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                            <stop offset="0%" stopColor="#FF3548" stopOpacity="0.35" />
-                            <stop offset="100%" stopColor="#E32636" stopOpacity="0.0" />
-                        </linearGradient>
-                    </defs>
-                    <path
-                        d="M 0,42 Q 25,40 50,30 T 90,28 T 120,12 T 140,6 L 140,45 L 0,45 Z"
-                        fill="url(#mountGrad)"
-                    />
-                    <path
-                        d="M 0,42 Q 25,40 50,30 T 90,28 T 120,12 T 140,6"
-                        fill="none"
-                        stroke="#FF3548"
-                        strokeWidth="1.8"
-                    />
-                </svg>
-            </div>
-        );
-    }
-
-    if (type === "sparkline") {
-        // Functions: Active curve with peaks
-        return (
-            <div className="mini-chart-wrap" aria-hidden="true">
-                <svg viewBox="0 0 140 45" preserveAspectRatio="none" className="mini-chart-svg">
-                    <defs>
-                        <linearGradient id="sparkGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                            <stop offset="0%" stopColor="#FF3548" stopOpacity="0.3" />
-                            <stop offset="100%" stopColor="#E32636" stopOpacity="0.0" />
-                        </linearGradient>
-                    </defs>
-                    <path
-                        d="M 0,34 Q 20,14 40,32 T 80,16 T 115,28 T 140,10 L 140,45 L 0,45 Z"
-                        fill="url(#sparkGrad)"
-                    />
-                    <path
-                        d="M 0,34 Q 20,14 40,32 T 80,16 T 115,28 T 140,10"
-                        fill="none"
-                        stroke="#FF3548"
-                        strokeWidth="1.8"
-                    />
-                </svg>
-            </div>
-        );
-    }
-
-    // Dependencies: Stepped / polygon wave
     return (
         <div className="mini-chart-wrap" aria-hidden="true">
             <svg viewBox="0 0 140 45" preserveAspectRatio="none" className="mini-chart-svg">
                 <defs>
-                    <linearGradient id="stepGrad" x1="0%" y1="0%" x2="0%" y2="100%">
-                        <stop offset="0%" stopColor="#FF3548" stopOpacity="0.28" />
+                    <linearGradient id="dynamicMetricGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+                        <stop offset="0%" stopColor="#FF3548" stopOpacity="0.35" />
                         <stop offset="100%" stopColor="#E32636" stopOpacity="0.0" />
                     </linearGradient>
                 </defs>
-                <path
-                    d="M 0,38 L 30,38 L 30,28 L 70,28 L 70,18 L 110,18 L 110,10 L 140,10 L 140,45 L 0,45 Z"
-                    fill="url(#stepGrad)"
-                />
-                <path
-                    d="M 0,38 L 30,38 L 30,28 L 70,28 L 70,18 L 110,18 L 110,10 L 140,10"
-                    fill="none"
-                    stroke="#FF3548"
-                    strokeWidth="1.6"
-                />
+                <path d={areaPath} fill="url(#dynamicMetricGrad)" />
+                <path d={linePath} fill="none" stroke="#FF3548" strokeWidth="1.8" />
             </svg>
         </div>
     );
 }
 
-// Icon resolver for metric cards
 function getMetricIcon(type) {
     switch (type) {
         case "files":
@@ -162,20 +60,12 @@ function getMetricIcon(type) {
     }
 }
 
-function MetricCard({
-    label,
-    value,
-    trendValue,
-    trendText,
-    chartType = "area",
-    iconType = "files",
-}) {
+function MetricCard({ label, value = "—", trendValue, trendText, series, iconType = "files" }) {
     const Icon = getMetricIcon(iconType);
 
     return (
         <Card className="metric-card-container">
             <div className="metric-card-inner">
-                {/* Header row: Label + Crimson Icon Badge */}
                 <div className="metric-card-header">
                     <span className="metric-card-label">{label}</span>
                     <div className="metric-icon-badge">
@@ -183,18 +73,15 @@ function MetricCard({
                     </div>
                 </div>
 
-                {/* Big bold value */}
                 <div className="metric-card-value font-mono">{value}</div>
 
-                {/* Trend status */}
                 <div className="metric-card-trend">
-                    <span className="trend-green font-mono">&uarr; {trendValue}</span>
-                    <span className="trend-text">{trendText}</span>
+                    {trendValue ? <span className="trend-green font-mono">{trendValue}</span> : null}
+                    <span className="trend-text">{trendText || "Live snapshot"}</span>
                 </div>
             </div>
 
-            {/* Embedded glowing crimson chart */}
-            <MetricMiniChart type={chartType} />
+            <MetricMiniChart series={series} />
 
             <style>{`
                 .cs-card.metric-card-container {
@@ -205,6 +92,7 @@ function MetricCard({
                     border-radius: 16px !important;
                     position: relative;
                     overflow: hidden;
+                    height: 100%;
                     min-height: 116px;
                     display: flex;
                     flex-direction: column;
@@ -218,11 +106,14 @@ function MetricCard({
                     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6), 0 0 20px rgba(227, 38, 54, 0.2) !important;
                 }
                 .metric-card-inner {
-                    padding: 14px 16px 6px 16px;
+                    padding: 14px 16px 14px 16px;
                     position: relative;
                     z-index: 2;
+                    height: 100%;
+                    overflow: hidden;
                     display: flex;
                     flex-direction: column;
+                    justify-content: space-between;
                 }
                 .metric-card-header {
                     display: flex;

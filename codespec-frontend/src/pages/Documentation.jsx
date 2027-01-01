@@ -148,14 +148,18 @@ function Documentation() {
         }
     };
 
-    const handleResolveAlert = (alertToResolve) => {
-        setAlerts((prev) => prev.filter((a) => a.id !== alertToResolve.id));
+    const handleResolveAlert = () => {
+        setSyncNotice({
+            type: "warning",
+            text: "Resolving documentation alerts is not yet implemented on the backend.",
+        });
     };
 
-    const handleApplySuggestion = (suggestionToApply) => {
-        setTimeout(() => {
-            setSuggestions((prev) => prev.filter((s) => s.id !== suggestionToApply.id));
-        }, 1500);
+    const handleApplySuggestion = () => {
+        setSyncNotice({
+            type: "warning",
+            text: "Applying documentation suggestions is not yet implemented on the backend.",
+        });
     };
 
     // Extract unique categories

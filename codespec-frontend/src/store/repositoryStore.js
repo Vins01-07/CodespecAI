@@ -53,8 +53,6 @@ export const useRepositoryStore = create((set, get) => ({
 
     setActiveRepository: (repo) => set({ activeRepository: repo }),
 
-    setRepositories: (repos) => set({ repositories: repos }),
-
     fetchRepositories: async () => {
         set({ isLoading: true, error: null });
         try {
@@ -112,38 +110,6 @@ export const useRepositoryStore = create((set, get) => ({
             activeRepository:
                 newRepo.status === "Ready" || !state.activeRepository
                     ? newRepo
-                    : state.activeRepository,
-        })),
-
-    removeRepository: (id) => {
-        clearTimer(ingestionTimers, id);
-        clearTimer(indexingTimers, id);
-        set((state) => {
-            const filtered = state.repositories.filter((r) => r.id !== id && r.url !== id);
-            return {
-                repositories: filtered,
-                activeRepository:
-                    state.activeRepository?.id === id || state.activeRepository?.url === id
-                        ? filtered[0] || null
-                        : state.activeRepository,
-            };
-        });
-    },
-
-    updateRepositoryStatus: (id, status, lastIndexed) =>
-        set((state) => ({
-            repositories: state.repositories.map((r) =>
-                r.id === id || r.url === id
-                    ? { ...r, status, lastIndexed: lastIndexed || r.lastIndexed }
-                    : r
-            ),
-            activeRepository:
-                state.activeRepository?.id === id || state.activeRepository?.url === id
-                    ? {
-                          ...state.activeRepository,
-                          status,
-                          lastIndexed: lastIndexed || state.activeRepository.lastIndexed,
-                      }
                     : state.activeRepository,
         })),
 

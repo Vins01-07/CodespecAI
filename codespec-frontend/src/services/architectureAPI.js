@@ -13,7 +13,7 @@ function mapNodeType(rawType) {
  * Normalizes backend ArchitectureResponse (or raw { nodes, edges })
  * into the shape expected by ArchitectureGraph and Dependencies views.
  */
-export function normalizeGraphData(rawData) {
+function normalizeGraphData(rawData) {
     if (!rawData) return { nodes: [], edges: [], summary: null, status: "empty", message: null };
 
     const rawNodes = Array.isArray(rawData.nodes) ? rawData.nodes : [];

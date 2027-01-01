@@ -1,13 +1,8 @@
 import { Network, ArrowRight } from "lucide-react";
 import Card from "../common/Card";
 
-function ArchitecturalResultsPanel({ query = "searchQuery" }) {
-    const nodes = [
-        { id: "fe", label: "Client Web App", type: "frontend", color: "#FF5A6E" },
-        { id: "api", label: "API Gateway", type: "service", color: "#FF3548" },
-        { id: "graph", label: "Graph Engine", type: "engine", color: "#FF3548" },
-        { id: "db", label: "Postgres DB", type: "storage", color: "#10B981" },
-    ];
+function ArchitecturalResultsPanel({ graphEvidence = [] }) {
+    const paths = Array.isArray(graphEvidence) ? graphEvidence : [];
 
     return (
         <Card className="arch-results-card">
@@ -16,39 +11,62 @@ function ArchitecturalResultsPanel({ query = "searchQuery" }) {
                     <div className="icon-accent">
                         <Network size={14} strokeWidth={2.2} />
                     </div>
-                    <span className="arch-results-title">Architectural Results</span>
+                    <span className="arch-results-title">Graph Evidence Paths</span>
                 </div>
-                <span className="arch-results-tag font-mono">AST TOPOLOGY MATCH</span>
+                <span className="arch-results-tag font-mono">
+                    {paths.length} PATH{paths.length === 1 ? "" : "S"}
+                </span>
             </div>
 
-            <div className="arch-flow-diagram">
-                {nodes.map((node, index) => (
-                    <div key={node.id} className="arch-flow-step">
-                        <div
-                            className="arch-flow-node"
-                            style={{
-                                borderColor: index === 1 || index === 2 ? "#FF3548" : "rgba(255, 255, 255, 0.1)",
-                                boxShadow: index === 1 || index === 2 ? "0 0 14px rgba(227, 38, 54, 0.25)" : "none",
-                            }}
-                        >
-                            <span
-                                className="arch-node-indicator"
-                                style={{ backgroundColor: node.color }}
-                            />
-                            <div className="arch-node-text">
-                                <span className="arch-node-name">{node.label}</span>
-                                <span className="arch-node-type font-mono">{node.type}</span>
-                            </div>
-                        </div>
+            {paths.length === 0 ? (
+                <div className="arch-empty-note">
+                    No Neo4j graph evidence paths returned for this search query.
+                </div>
+            ) : (
+                <div className="arch-paths-list">
+                    {paths.slice(0, 8).map((ev, idx) => {
+                        const entityIds = Array.isArray(ev.path?.entity_ids)
+                            ? ev.path.entity_ids
+                            : [ev.entity_id].filter(Boolean);
+                        const rels = Array.isArray(ev.path?.relationships)
+                            ? ev.path.relationships
+                            : [];
 
-                        {index < nodes.length - 1 && (
-                            <div className="arch-flow-arrow">
-                                <ArrowRight size={14} className="flow-arrow-icon" />
+                        return (
+                            <div key={`${ev.entity_id}-${idx}`} className="arch-flow-diagram">
+                                {entityIds.map((entityId, stepIdx) => (
+                                    <div key={`${entityId}-${stepIdx}`} className="arch-flow-step">
+                                        <div className="arch-flow-node">
+                                            <span className="arch-node-indicator" />
+                                            <div className="arch-node-text">
+                                                <span className="arch-node-name font-mono">
+                                                    {entityId}
+                                                </span>
+                                                <span className="arch-node-type font-mono">
+                                                    {stepIdx === entityIds.length - 1
+                                                        ? ev.entity_kind || "symbol"
+                                                        : `hop ${stepIdx + 1}`}
+                                                </span>
+                                            </div>
+                                        </div>
+
+                                        {stepIdx < entityIds.length - 1 && (
+                                            <div className="arch-flow-arrow">
+                                                <ArrowRight size={13} className="flow-arrow-icon" />
+                                                {rels[stepIdx] && (
+                                                    <span className="arch-rel-tag font-mono">
+                                                        {rels[stepIdx]}
+                                                    </span>
+                                                )}
+                                            </div>
+                                        )}
+                                    </div>
+                                ))}
                             </div>
-                        )}
-                    </div>
-                ))}
-            </div>
+                        );
+                    })}
+                </div>
+            )}
 
             <style>{`
                 .arch-results-card {
@@ -81,39 +99,48 @@ function ArchitecturalResultsPanel({ query = "searchQuery" }) {
                     color: var(--secondary-text);
                     letter-spacing: 0.05em;
                 }
+                .arch-empty-note {
+                    font-size: 12px;
+                    color: var(--secondary-text);
+                    padding: 12px 14px;
+                    background: #090A0D;
+                    border: 1px solid rgba(255, 255, 255, 0.06);
+                    border-radius: 10px;
+                }
+                .arch-paths-list {
+                    display: flex;
+                    flex-direction: column;
+                    gap: 8px;
+                }
                 .arch-flow-diagram {
                     display: flex;
                     align-items: center;
-                    justify-content: space-between;
                     background: #090A0D;
                     border: 1px solid rgba(255, 255, 255, 0.06);
-                    border-radius: 12px;
-                    padding: 16px 20px;
+                    border-radius: 10px;
+                    padding: 10px 12px;
                     flex-wrap: wrap;
-                    gap: 12px;
+                    gap: 8px;
                 }
                 .arch-flow-step {
                     display: flex;
                     align-items: center;
-                    gap: 12px;
-                    flex: 1;
-                    min-width: 130px;
+                    gap: 8px;
                 }
                 .arch-flow-node {
-                    flex: 1;
                     display: flex;
                     align-items: center;
-                    gap: 10px;
+                    gap: 8px;
                     background: #15161B;
-                    border: 1px solid rgba(255, 255, 255, 0.08);
-                    border-radius: 10px;
-                    padding: 10px 14px;
-                    transition: all var(--duration-fast) ease;
+                    border: 1px solid rgba(255, 255, 255, 0.1);
+                    border-radius: 8px;
+                    padding: 6px 10px;
                 }
                 .arch-node-indicator {
-                    width: 7px;
-                    height: 7px;
+                    width: 6px;
+                    height: 6px;
                     border-radius: 50%;
+                    background-color: #FF3548;
                     flex-shrink: 0;
                 }
                 .arch-node-text {
@@ -122,19 +149,25 @@ function ArchitecturalResultsPanel({ query = "searchQuery" }) {
                     gap: 1px;
                 }
                 .arch-node-name {
-                    font-size: 12px;
-                    font-weight: 700;
+                    font-size: 11px;
+                    font-weight: 600;
                     color: #F5F5F7;
+                    word-break: break-all;
                 }
                 .arch-node-type {
-                    font-size: 9.5px;
+                    font-size: 9px;
                     color: var(--secondary-text);
                     text-transform: uppercase;
                 }
                 .arch-flow-arrow {
-                    color: var(--bright-red);
-                    display: flex;
+                    display: inline-flex;
                     align-items: center;
+                    gap: 4px;
+                    color: var(--bright-red);
+                }
+                .arch-rel-tag {
+                    font-size: 9px;
+                    color: var(--secondary-text);
                 }
             `}</style>
         </Card>
@@ -142,4 +175,3 @@ function ArchitecturalResultsPanel({ query = "searchQuery" }) {
 }
 
 export default ArchitecturalResultsPanel;
-

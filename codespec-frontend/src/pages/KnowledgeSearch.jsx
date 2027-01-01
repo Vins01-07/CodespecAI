@@ -1,4 +1,5 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useCallback } from "react";
+import { useSearchParams } from "react-router-dom";
 import { Search, FolderGit2, AlertCircle, RefreshCw, Terminal, BookOpen, Compass } from "lucide-react";
 import useRepositoryStore from "../store/repositoryStore";
 import searchApi from "../services/searchApi";
@@ -14,8 +15,10 @@ import Badge from "../components/common/Badge";
 
 function KnowledgeSearch() {
     const { activeRepository, repositories, fetchRepositories, hasLoaded } = useRepositoryStore();
+    const [searchParams] = useSearchParams();
     const [query, setQuery] = useState("");
     const [results, setResults] = useState([]);
+    const [graphEvidence, setGraphEvidence] = useState([]);
     const [hasSearched, setHasSearched] = useState(false);
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState(null);
@@ -30,12 +33,13 @@ function KnowledgeSearch() {
         }
     }, [hasLoaded, fetchRepositories]);
 
-    const handleSearch = async (searchQuery) => {
+    const handleSearch = useCallback(async (searchQuery) => {
         const trimmed = searchQuery?.trim() || "";
         setQuery(trimmed);
 
         if (!trimmed) {
             setResults([]);
+            setGraphEvidence([]);
             setHasSearched(false);
             setError(null);
             return;
@@ -55,13 +59,22 @@ function KnowledgeSearch() {
         try {
             const data = await searchApi.search(trimmed, currentRepo.url);
             setResults(data?.results || []);
+            setGraphEvidence(data?.graph_evidence || []);
         } catch (err) {
             setError(getApiErrorMessage(err, "Unable to search the codebase via /api/v1/retrieval/search."));
             setResults([]);
+            setGraphEvidence([]);
         } finally {
             setIsLoading(false);
         }
-    };
+    }, [currentRepo?.url]);
+
+    useEffect(() => {
+        const q = searchParams.get("q");
+        if (q && q.trim() && currentRepo?.url) {
+            handleSearch(q.trim());
+        }
+    }, [searchParams, currentRepo?.url, handleSearch]);
 
     const handleRetry = () => {
         if (query) {
@@ -129,7 +142,7 @@ function KnowledgeSearch() {
                                 onFilterChange={setActiveFilter}
                             />
                             {/* Architectural Results Flow Panel matching screenshot */}
-                            <ArchitecturalResultsPanel query={query} />
+                            <ArchitecturalResultsPanel graphEvidence={graphEvidence} />
                         </>
                     ) : (
                         <div className="search-empty-card cs-card">

@@ -117,6 +117,8 @@ function Ingestion() {
         ingestionTasks,
         indexingTasks,
         triggerSemanticIndexing,
+        stopIngestionPolling,
+        stopIndexingPolling,
     } = useRepositoryStore();
 
     const [selectedRepoId, setSelectedRepoId] = useState(null);
@@ -128,6 +130,17 @@ function Ingestion() {
             fetchRepositories();
         }
     }, [hasLoaded, fetchRepositories]);
+
+    useEffect(() => {
+        return () => {
+            Object.keys(useRepositoryStore.getState().ingestionTasks || {}).forEach((key) => {
+                stopIngestionPolling(key);
+            });
+            Object.keys(useRepositoryStore.getState().indexingTasks || {}).forEach((key) => {
+                stopIndexingPolling(key);
+            });
+        };
+    }, [stopIngestionPolling, stopIndexingPolling]);
 
     // Derive the repo to display: first pick selected, then any processing, then active
     const processingRepos = repositories.filter(

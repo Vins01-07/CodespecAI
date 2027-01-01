@@ -14,10 +14,8 @@ function GraphControls({
     showMinimap = true,
     onToggleMinimap,
     onAutoLayout,
-    onResetSelection,
-    hasSelection = false,
 }) {
-    const { zoomIn, zoomOut, fitView, setViewport } = useReactFlow();
+    const { zoomIn, zoomOut, fitView } = useReactFlow();
 
     const handleZoomIn = () => {
         zoomIn({ duration: 250 });

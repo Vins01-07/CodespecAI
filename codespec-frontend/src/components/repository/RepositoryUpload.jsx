@@ -141,9 +141,7 @@ function RepositoryUpload({ onSuccess, onCancel }) {
                         : `Repository "${repoName}" queued for ingestion.`
                 );
 
-                setTimeout(() => {
-                    if (onSuccess) onSuccess(newRepo);
-                }, 600);
+                if (onSuccess) onSuccess(newRepo);
             } catch (err) {
                 setError(getApiErrorMessage(err, "Failed to dispatch git ingestion task."));
             } finally {
@@ -197,9 +195,7 @@ function RepositoryUpload({ onSuccess, onCancel }) {
                         : `Archive "${zipFile.name}" uploaded and queued for ingestion.`
                 );
 
-                setTimeout(() => {
-                    if (onSuccess) onSuccess(newRepo);
-                }, 600);
+                if (onSuccess) onSuccess(newRepo);
             } catch (err) {
                 setError(getApiErrorMessage(err, "Failed to upload ZIP archive for ingestion."));
             } finally {

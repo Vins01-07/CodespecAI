@@ -3,19 +3,7 @@ import { AlertTriangle, AlertCircle, Info, ArrowRight, ShieldAlert } from "lucid
 import Card from "../common/Card";
 import Badge from "../common/Badge";
 
-const defaultAlerts = [
-    {
-        id: "alert-1",
-        type: "info",
-        title: "Documentation Sync Not Implemented",
-        module: "POST /api/v1/chat/sync-docs",
-        detail: "Module 3 Active Documentation Sync returns HTTP 501 until implemented on the backend.",
-        severity: "info",
-        time: "Live status",
-    },
-];
-
-function DocumentationAlerts({ alerts = defaultAlerts }) {
+function DocumentationAlerts({ alerts = [] }) {
     return (
         <Card className="doc-alerts-card">
             <div className="doc-alerts-header">
@@ -25,50 +13,75 @@ function DocumentationAlerts({ alerts = defaultAlerts }) {
                     </div>
                     <div className="doc-header-text">
                         <span className="doc-alerts-title">Documentation Alerts</span>
-                        <span className="doc-alerts-subtitle">Real-time sync warnings</span>
+                        <span className="doc-alerts-subtitle">Live task &amp; sync status</span>
                     </div>
                 </div>
                 <Badge variant="primary" className="doc-count-badge font-mono">
-                    {alerts.length} PENDING
+                    {alerts.length} ACTIVE
                 </Badge>
             </div>
 
-            <div className="alerts-list">
-                {alerts.map((alert) => {
-                    const isDanger = alert.severity === "danger";
-                    const isInfo = alert.severity === "info";
-                    const Icon = isDanger ? AlertCircle : isInfo ? Info : AlertTriangle;
-                    const accentColor = isDanger ? "var(--bright-red)" : isInfo ? "#168CA3" : "#F59E0B";
-                    const bgTint = isDanger ? "rgba(255, 53, 72, 0.12)" : isInfo ? "rgba(22, 140, 163, 0.12)" : "rgba(245, 158, 11, 0.12)";
-                    const borderTint = isDanger ? "rgba(255, 53, 72, 0.3)" : isInfo ? "rgba(22, 140, 163, 0.3)" : "rgba(245, 158, 11, 0.3)";
+            {alerts.length === 0 ? (
+                <div className="alerts-empty">
+                    No live alerts reported. Documentation drift endpoints are not yet enabled in the backend.
+                </div>
+            ) : (
+                <div className="alerts-list">
+                    {alerts.map((alert) => {
+                        const isDanger = alert.severity === "danger";
+                        const isInfo = alert.severity === "info";
+                        const Icon = isDanger ? AlertCircle : isInfo ? Info : AlertTriangle;
+                        const accentColor = isDanger
+                            ? "var(--bright-red)"
+                            : isInfo
+                            ? "#168CA3"
+                            : "#F59E0B";
+                        const bgTint = isDanger
+                            ? "rgba(255, 53, 72, 0.12)"
+                            : isInfo
+                            ? "rgba(22, 140, 163, 0.12)"
+                            : "rgba(245, 158, 11, 0.12)";
+                        const borderTint = isDanger
+                            ? "rgba(255, 53, 72, 0.3)"
+                            : isInfo
+                            ? "rgba(22, 140, 163, 0.3)"
+                            : "rgba(245, 158, 11, 0.3)";
 
-                    return (
-                        <div key={alert.id} className="alert-item">
-                            <div
-                                className="alert-item-icon"
-                                style={{ background: bgTint, color: accentColor, borderColor: borderTint }}
-                            >
-                                <Icon size={14} strokeWidth={2.2} />
-                            </div>
-
-                            <div className="alert-item-body">
-                                <div className="alert-item-header">
-                                    <span className="alert-item-title">{alert.title}</span>
-                                    <span
-                                        className="alert-severity-tag font-mono"
-                                        style={{ color: accentColor }}
-                                    >
-                                        {alert.severity.toUpperCase()}
-                                    </span>
+                        return (
+                            <div key={alert.id} className="alert-item">
+                                <div
+                                    className="alert-item-icon"
+                                    style={{
+                                        background: bgTint,
+                                        color: accentColor,
+                                        borderColor: borderTint,
+                                    }}
+                                >
+                                    <Icon size={14} strokeWidth={2.2} />
                                 </div>
 
-                                <div className="alert-item-module font-mono">{alert.module}</div>
-                                <div className="alert-item-detail">{alert.detail}</div>
+                                <div className="alert-item-body">
+                                    <div className="alert-item-header">
+                                        <span className="alert-item-title">{alert.title}</span>
+                                        <span
+                                            className="alert-severity-tag font-mono"
+                                            style={{ color: accentColor }}
+                                        >
+                                            {(alert.severity || "info").toUpperCase()}
+                                        </span>
+                                    </div>
+                                    {alert.module && (
+                                        <div className="alert-item-module font-mono">
+                                            {alert.module}
+                                        </div>
+                                    )}
+                                    <div className="alert-item-detail">{alert.detail}</div>
+                                </div>
                             </div>
-                        </div>
-                    );
-                })}
-            </div>
+                        );
+                    })}
+                </div>
+            )}
 
             <div className="doc-alerts-footer">
                 <Link to="/documentation" className="view-doc-link">
@@ -112,6 +125,15 @@ function DocumentationAlerts({ alerts = defaultAlerts }) {
                 .doc-count-badge {
                     font-size: 10px;
                 }
+                .alerts-empty {
+                    padding: 14px;
+                    background: #101115;
+                    border: 1px solid rgba(255, 255, 255, 0.06);
+                    border-radius: 10px;
+                    font-size: 11.5px;
+                    color: var(--secondary-text);
+                    line-height: 1.45;
+                }
                 .alerts-list {
                     display: flex;
                     flex-direction: column;
@@ -125,10 +147,6 @@ function DocumentationAlerts({ alerts = defaultAlerts }) {
                     background: #101115;
                     border: 1px solid rgba(255, 255, 255, 0.06);
                     border-radius: 10px;
-                    transition: border-color var(--duration-fast) ease;
-                }
-                .alert-item:hover {
-                    border-color: rgba(227, 38, 54, 0.3);
                 }
                 .alert-item-icon {
                     width: 26px;
@@ -185,11 +203,6 @@ function DocumentationAlerts({ alerts = defaultAlerts }) {
                     font-size: 11.5px;
                     font-weight: 600;
                     color: var(--bright-red);
-                    transition: all var(--duration-fast) ease;
-                }
-                .view-doc-link:hover {
-                    color: #FFFFFF;
-                    transform: translateX(2px);
                 }
             `}</style>
         </Card>

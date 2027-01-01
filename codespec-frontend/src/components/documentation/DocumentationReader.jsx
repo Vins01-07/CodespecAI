@@ -17,6 +17,7 @@ import {
     GitBranch,
 } from "lucide-react";
 import Badge from "../common/Badge";
+import useArchitectureStore from "../../store/architectureStore";
 
 // Helper to convert heading text to URL-friendly anchor ID
 function slugify(text) {
@@ -57,47 +58,63 @@ function RenderCodeBlock({ code, language }) {
     );
 }
 
-// Visual Architecture Diagram Box for System Architecture Specs
+// Visual Architecture Diagram Box driven by live architecture graph summary
 function ArchitectureFlowDiagram() {
+    const graphData = useArchitectureStore((state) => state.graphData);
+    const summary = graphData?.summary;
+
+    if (!summary) {
+        return (
+            <div className="doc-arch-flow-diagram">
+                <div className="arch-flow-header">
+                    <div className="arch-flow-title">
+                        <Network size={14} className="arch-icon-cyan" />
+                        <span>Architectural Topology Summary</span>
+                    </div>
+                    <Badge variant="default">UNLOADED</Badge>
+                </div>
+                <p style={{ margin: 0, fontSize: "12px", color: "var(--secondary-text)" }}>
+                    Open Architecture or select an ingested repository to display live graph counts.
+                </p>
+            </div>
+        );
+    }
+
     return (
         <div className="doc-arch-flow-diagram">
             <div className="arch-flow-header">
                 <div className="arch-flow-title">
                     <Network size={14} className="arch-icon-cyan" />
-                    <span>Architectural Pipeline &amp; Data Flow Topology</span>
+                    <span>Architectural Topology Summary</span>
                 </div>
-                <Badge variant="primary">LIVE SPEC</Badge>
+                <Badge variant="primary">LIVE GRAPH</Badge>
             </div>
 
             <div className="arch-flow-tiers">
                 <div className="flow-tier-node tier-client">
-                    <span className="tier-tag">CLIENT TIER</span>
-                    <span className="tier-name">React / Vite UI</span>
-                    <span className="tier-sub font-mono">Port 5173</span>
+                    <span className="tier-tag">FILES</span>
+                    <span className="tier-name">{summary.files ?? 0}</span>
                 </div>
 
                 <div className="flow-arrow">&rarr;</div>
 
                 <div className="flow-tier-node tier-gateway">
-                    <span className="tier-tag">GATEWAY</span>
-                    <span className="tier-name">FastAPI Proxy</span>
-                    <span className="tier-sub font-mono">Port 8000</span>
+                    <span className="tier-tag">CLASSES</span>
+                    <span className="tier-name">{summary.classes ?? 0}</span>
                 </div>
 
                 <div className="flow-arrow">&rarr;</div>
 
                 <div className="flow-tier-node tier-core">
-                    <span className="tier-tag">ANALYSIS ENGINE</span>
-                    <span className="tier-name">AST / tree-sitter</span>
-                    <span className="tier-sub font-mono">Neo4j Graph</span>
+                    <span className="tier-tag">FUNCTIONS</span>
+                    <span className="tier-name">{summary.functions ?? 0}</span>
                 </div>
 
                 <div className="flow-arrow">&rarr;</div>
 
                 <div className="flow-tier-node tier-storage">
-                    <span className="tier-tag">PERSISTENCE</span>
-                    <span className="tier-name">Postgres &amp; Redis</span>
-                    <span className="tier-sub font-mono">L2 Cache</span>
+                    <span className="tier-tag">EDGES</span>
+                    <span className="tier-name">{summary.edges ?? 0}</span>
                 </div>
             </div>
         </div>

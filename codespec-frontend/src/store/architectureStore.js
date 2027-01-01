@@ -12,12 +12,6 @@ export const useArchitectureStore = create((set) => ({
     typeFilter: "all",
     searchQuery: "",
 
-    setTypeFilter: (filter) => set({ typeFilter: filter }),
-    setSearchQuery: (query) => set({ searchQuery: query }),
-
-    setSelectedNode: (node) => set({ selectedNode: node }),
-    setSelectedNodeDetails: (details) => set({ selectedNodeDetails: details }),
-
     clearSelection: () => set({ selectedNode: null, selectedNodeDetails: null }),
 
     fetchGraph: async (repoUrl = null, options = {}) => {
@@ -62,8 +56,6 @@ export const useArchitectureStore = create((set) => ({
             set({ selectedNodeDetails: node, isLoadingDetails: false });
         }
     },
-
-    setGraphData: (data) => set({ graphData: data }),
 }));
 
 export default useArchitectureStore;

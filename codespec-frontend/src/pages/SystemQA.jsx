@@ -17,9 +17,13 @@ import {
     Paperclip,
     Plus,
     CornerDownLeft,
+    User,
+    X,
+    Database,
 } from "lucide-react";
 import useRepositoryStore from "../store/repositoryStore";
 import chatApi from "../services/chatApi";
+import ragApi from "../services/ragApi";
 import { getApiErrorMessage } from "../services/api";
 import Badge from "../components/common/Badge";
 import IridescentOrb from "../components/chat/IridescentOrb";
@@ -201,7 +205,7 @@ function MessageBubble({ message }) {
             {/* Avatar */}
             <div className={`chat-avatar ${isUser ? "user-avatar" : "assistant-avatar"}`}>
                 {isUser ? (
-                    <span className="font-mono">RP</span>
+                    <User size={15} />
                 ) : (
                     <BrandHexIcon size={16} />
                 )}
@@ -277,15 +281,61 @@ function SystemQA() {
     const [messages, setMessages] = useState([]);
     const [inputValue, setInputValue] = useState("");
     const [isLoading, setIsLoading] = useState(false);
+    const [attachedFile, setAttachedFile] = useState(null); // { name, content }
+    const [ragPreview, setRagPreview] = useState(null);
+    const [isPreviewLoading, setIsPreviewLoading] = useState(false);
+    const [ragError, setRagError] = useState(null);
 
     const readyRepositories = repositories.filter((r) => r.status === "Ready");
     const currentRepo = activeRepository?.status === "Ready" ? activeRepository : readyRepositories[0] || activeRepository;
 
     const inputRef = useRef(null);
     const heroInputRef = useRef(null);
+    const fileInputRef = useRef(null);
     const messagesEndRef = useRef(null);
 
     const hasMessages = messages.length > 0;
+
+    const handleFilePicked = async (event) => {
+        const file = event.target.files?.[0];
+        event.target.value = "";
+        if (!file) return;
+        try {
+            const text = await file.text();
+            setAttachedFile({
+                name: file.name,
+                content: text.slice(0, 6000),
+            });
+        } catch {
+            setAttachedFile({
+                name: file.name,
+                content: "",
+            });
+        }
+    };
+
+    const handlePreviewContext = useCallback(async () => {
+        const question = inputValue.trim();
+        if (!question) return;
+        if (!currentRepo?.url) {
+            setRagError("Select an ingested repository before previewing RAG context.");
+            return;
+        }
+        setIsPreviewLoading(true);
+        setRagError(null);
+        try {
+            const data = await ragApi.buildContext({
+                repo_url: currentRepo.url,
+                query: question,
+            });
+            setRagPreview(data);
+        } catch (err) {
+            setRagPreview(null);
+            setRagError(getApiErrorMessage(err, "Failed to load grounded context from /api/v1/rag/context."));
+        } finally {
+            setIsPreviewLoading(false);
+        }
+    }, [inputValue, currentRepo?.url]);
 
     useEffect(() => {
         if (!hasLoaded) {
@@ -351,10 +401,16 @@ function SystemQA() {
 
             setIsLoading(true);
 
+            const effectiveQuestion = attachedFile?.content
+                ? `${question}\n\n[Attached file: ${attachedFile.name}]\n${attachedFile.content}`
+                : attachedFile?.name
+                ? `${question}\n\n[Attached file: ${attachedFile.name}]`
+                : question;
+
             try {
                 const response = await chatApi.ask({
                     repository_url: currentRepo.url,
-                    question,
+                    question: effectiveQuestion.slice(0, 4000),
                 });
 
                 if (response?.notImplemented || response?.status === 501) {
@@ -403,9 +459,10 @@ function SystemQA() {
                 setMessages((prev) => [...prev, errorMessage]);
             } finally {
                 setIsLoading(false);
+                setAttachedFile(null);
             }
         },
-        [inputValue, isLoading, currentRepo?.url]
+        [inputValue, isLoading, currentRepo?.url, attachedFile]
     );
 
     const handleKeyDown = (e) => {
@@ -417,8 +474,15 @@ function SystemQA() {
 
     return (
         <div className="system-qa-viewport">
+            <input
+                ref={fileInputRef}
+                type="file"
+                accept=".py,.js,.jsx,.ts,.tsx,.java,.go,.rs,.md,.txt,.json,.yaml,.yml,.toml,.css,.html"
+                style={{ display: "none" }}
+                onChange={handleFilePicked}
+            />
             {/* ══════════════════════════════════════════════════════════
-                HERO VIEW: Visual Centerpiece matching reference screenshot
+                HERO VIEW
                 ══════════════════════════════════════════════════════════ */}
             {!hasMessages ? (
                 <div className="qa-hero-centerpiece">
@@ -429,10 +493,10 @@ function SystemQA() {
 
                     {/* Centered Greeting & Subtitle */}
                     <div className="qa-hero-text">
-                        <span className="qa-hero-salutation">Hi, Raj</span>
+                        <span className="qa-hero-salutation">CodeSpec AI</span>
                         <h1 className="qa-hero-headline">How can I help today?</h1>
                         <p className="qa-hero-subheadline">
-                            I&apos;m here to help &mdash; from quick codebase answers to deep architectural insights.
+                            Ask grounded questions across AST symbols, dependency graphs, and retrieved source context.
                         </p>
                     </div>
 
@@ -441,8 +505,8 @@ function SystemQA() {
                         {/* Top banner pill */}
                         <div className="qa-hero-composer-topbar">
                             <div className="qa-hero-pro-tag">
-                                <Sparkles size={13} className="sparkle-tag-icon" />
-                                <span>Unlock more features with Pro</span>
+                                <Database size={13} className="sparkle-tag-icon" />
+                                <span>Grounded GraphRAG Context</span>
                             </div>
 
                             {currentRepo && (
@@ -452,6 +516,21 @@ function SystemQA() {
                                 </div>
                             )}
                         </div>
+
+                        {attachedFile && (
+                            <div style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "11.5px", color: "#E2E8F0", background: "rgba(255,255,255,0.05)", padding: "5px 10px", borderRadius: "8px", alignSelf: "flex-start" }}>
+                                <FileText size={12} />
+                                <span className="font-mono">{attachedFile.name}</span>
+                                <button
+                                    type="button"
+                                    onClick={() => setAttachedFile(null)}
+                                    style={{ background: "transparent", border: "none", color: "#A1A1AC", cursor: "pointer", display: "flex", padding: 0 }}
+                                    title="Remove attached file"
+                                >
+                                    <X size={12} />
+                                </button>
+                            </div>
+                        )}
 
                         {/* Large Textarea */}
                         <textarea
@@ -471,11 +550,22 @@ function SystemQA() {
                                 <button
                                     type="button"
                                     className="qa-hero-pill-btn"
-                                    title="Import file or symbol reference"
-                                    onClick={() => heroInputRef.current?.focus()}
+                                    title="Load a local file into the query context"
+                                    onClick={() => fileInputRef.current?.click()}
                                 >
                                     <Paperclip size={13} />
                                     <span>Import file</span>
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className="qa-hero-pill-btn"
+                                    title="Preview retrieved RAG context via POST /api/v1/rag/context"
+                                    onClick={handlePreviewContext}
+                                    disabled={!inputValue.trim() || isPreviewLoading}
+                                >
+                                    <Database size={13} />
+                                    <span>{isPreviewLoading ? "Loading..." : "Preview context"}</span>
                                 </button>
 
                                 <div className="qa-hero-repo-picker">
@@ -515,6 +605,54 @@ function SystemQA() {
                             </div>
                         </div>
                     </div>
+
+                    {/* RAG Context Preview Panel */}
+                    {(ragError || ragPreview) && (
+                        <div
+                            className="qa-hero-composer-card"
+                            style={{ textAlign: "left", marginTop: "8px", padding: "14px 16px" }}
+                        >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+                                <span className="font-mono" style={{ fontSize: "11px", fontWeight: 700, color: "#00F2FE" }}>
+                                    {ragError
+                                        ? "RAG CONTEXT ERROR"
+                                        : `RAG CONTEXT: ${ragPreview.items?.length || 0} chunks · ${ragPreview.graph_evidence?.length || 0} graph paths`}
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setRagPreview(null);
+                                        setRagError(null);
+                                    }}
+                                    style={{ background: "transparent", border: "none", color: "#A1A1AC", cursor: "pointer" }}
+                                    title="Close context preview"
+                                >
+                                    <X size={14} />
+                                </button>
+                            </div>
+                            {ragError ? (
+                                <p style={{ margin: 0, fontSize: "12px", color: "var(--bright-red)" }}>{ragError}</p>
+                            ) : (
+                                <div style={{ display: "flex", flexDirection: "column", gap: "6px", maxHeight: "220px", overflowY: "auto" }}>
+                                    {(ragPreview.items || []).map((item) => (
+                                        <div
+                                            key={item.chunk_id || item.entity_id}
+                                            style={{ fontSize: "11.5px", padding: "8px 10px", background: "#0B0C10", border: "1px solid rgba(255,255,255,0.06)", borderRadius: "8px" }}
+                                        >
+                                            <div className="font-mono" style={{ color: "#F5F5F7", fontWeight: 600 }}>
+                                                {item.file_path}:{item.start_line}-{item.end_line} ({item.entity_name})
+                                            </div>
+                                        </div>
+                                    ))}
+                                    {(ragPreview.items || []).length === 0 && (
+                                        <span style={{ fontSize: "12px", color: "#A1A1AC" }}>
+                                            No matching chunks returned for this query.
+                                        </span>
+                                    )}
+                                </div>
+                            )}
+                        </div>
+                    )}
 
                     {/* Three Quick Action Cards below composer */}
                     <div className="qa-hero-quick-cards-grid">
@@ -623,8 +761,8 @@ function SystemQA() {
                             <button
                                 type="button"
                                 className="composer-attach-btn"
-                                title="Attach symbol or file"
-                                onClick={() => inputRef.current?.focus()}
+                                title="Load a local file into the query context"
+                                onClick={() => fileInputRef.current?.click()}
                             >
                                 <Paperclip size={14} />
                             </button>

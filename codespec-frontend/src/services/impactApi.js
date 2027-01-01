@@ -10,7 +10,7 @@ function entityLabel(entity) {
  * { repository_id, root, direct_dependencies, transitive_dependencies, affected_dependents, max_depth, truncated }
  * into fields consumed cleanly by ImpactResult and ImpactGraph without fabricating fake risk scores.
  */
-export function normalizeImpactResponse(data, meta = {}) {
+function normalizeImpactResponse(data, meta = {}) {
     if (!data || !data.root) {
         return null;
     }

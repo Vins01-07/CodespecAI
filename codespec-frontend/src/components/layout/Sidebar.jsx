@@ -1,7 +1,5 @@
-import { useState } from "react";
 import { NavLink } from "react-router-dom";
 import useUiStore from "../../store/uiStore";
-import Modal from "../common/Modal";
 import {
     LayoutDashboard,
     FolderGit2,
@@ -12,9 +10,6 @@ import {
     MessageSquare,
     GitCompare,
     FileText,
-    Sparkles,
-    ArrowRight,
-    Check,
 } from "lucide-react";
 
 // Red Hexagonal Brand Mark Icon matching the reference screenshot
@@ -108,22 +103,6 @@ const navigation = [
 function Sidebar({ isOpen = false, onClose }) {
     const sidebarCollapsed = useUiStore((state) => state.sidebarCollapsed);
     const toggleSidebar = useUiStore((state) => state.toggleSidebar);
-    const [upgradeOpen, setUpgradeOpen] = useState(false);
-    const [billingCycle, setBillingCycle] = useState("annual");
-    const [upgradeComplete, setUpgradeComplete] = useState(false);
-    const [isPro, setIsPro] = useState(() => localStorage.getItem("codespecPro") === "active");
-
-    const activateTrial = () => {
-        localStorage.setItem("codespecPro", "active");
-        localStorage.setItem("codespecProBilling", billingCycle);
-        setIsPro(true);
-        setUpgradeComplete(true);
-    };
-
-    const closeUpgrade = () => {
-        setUpgradeOpen(false);
-        setUpgradeComplete(false);
-    };
 
     return (
         <aside className={`sidebar ${isOpen ? "open" : ""} ${sidebarCollapsed ? "collapsed" : ""}`}>
@@ -168,118 +147,7 @@ function Sidebar({ isOpen = false, onClose }) {
                 ))}
             </nav>
 
-            {/* Pro Upgrade Footer Card */}
-            <div className="sidebar-footer">
-                <div className="pro-card">
-                    <div className="pro-header">
-                        <div className="pro-icon-wrap">
-                            <Sparkles size={12} />
-                        </div>
-                        <div className="pro-title-row">
-                            <span className="pro-title">CodeSpec AI</span>
-                            <span className="pro-badge font-mono">PRO</span>
-                        </div>
-                    </div>
-
-                    <p className="pro-desc">
-                        Unlock advanced codebase insights with premium features.
-                    </p>
-
-                    <button
-                        className="upgrade-button font-mono"
-                        type="button"
-                        onClick={() => setUpgradeOpen(true)}
-                    >
-                        <span>{isPro ? "Manage plan" : "Upgrade now"}</span>
-                        <ArrowRight size={12} />
-                    </button>
-                </div>
-            </div>
-
-            <Modal
-                isOpen={upgradeOpen}
-                onClose={closeUpgrade}
-                title={upgradeComplete ? "Upgrade complete" : "Upgrade to CodeSpec AI Pro"}
-                panelClassName="upgrade-modal-panel"
-            >
-                {upgradeComplete ? (
-                    <div className="upgrade-success">
-                        <div className="upgrade-success-icon">
-                            <Check size={22} />
-                        </div>
-                        <h4>Your Pro trial is active</h4>
-                        <p>
-                            Your {billingCycle === "annual" ? "annual" : "monthly"} plan is ready.
-                            Premium codebase insights are now unlocked.
-                        </p>
-                        <button className="upgrade-cta" type="button" onClick={closeUpgrade}>
-                            Continue to dashboard
-                        </button>
-                    </div>
-                ) : (
-                    <div className="upgrade-modal-content">
-                        <div className="upgrade-billing-toggle" role="group" aria-label="Billing cycle">
-                            <button
-                                type="button"
-                                className={billingCycle === "monthly" ? "active" : ""}
-                                onClick={() => setBillingCycle("monthly")}
-                            >
-                                Monthly
-                            </button>
-                            <button
-                                type="button"
-                                className={billingCycle === "annual" ? "active" : ""}
-                                onClick={() => setBillingCycle("annual")}
-                            >
-                                Annual <span>Save 20%</span>
-                            </button>
-                        </div>
-
-                        <div className="upgrade-plan">
-                            <div>
-                                <span className="upgrade-plan-label">Pro plan</span>
-                                <div className="upgrade-price">
-                                    {billingCycle === "annual" ? "$19" : "$24"}
-                                    <span>/month</span>
-                                </div>
-                            </div>
-                            <p>{billingCycle === "annual" ? "$228 billed annually" : "Billed monthly"}</p>
-                        </div>
-
-                        <ul className="upgrade-features">
-                            <li><Check size={15} /> Unlimited repository analysis</li>
-                            <li><Check size={15} /> Advanced architecture intelligence</li>
-                            <li><Check size={15} /> Change impact and dependency insights</li>
-                            <li><Check size={15} /> Priority documentation suggestions</li>
-                        </ul>
-
-                        <button className="upgrade-cta" type="button" onClick={activateTrial}>
-                            {isPro ? "Update plan" : "Start 14-day free trial"}
-                            <ArrowRight size={14} />
-                        </button>
-                        <span className="upgrade-note">No payment is charged today.</span>
-                    </div>
-                )}
-            </Modal>
-
             <style>{`
-                .upgrade-modal-overlay.modal-overlay {
-                    background: rgba(16, 17, 21, 0.3) !important;
-                    backdrop-filter: blur(1.5px) !important;
-                }
-                .upgrade-modal-panel {
-                    max-width: 360px !important;
-                    min-height: min(720px, calc(100vh - 32px));
-                    background: rgba(86, 18, 26, 0.78) !important;
-                    border-color: rgba(255, 92, 104, 0.32) !important;
-                    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.72),
-                        inset 0 1px rgba(255, 255, 255, 0.08) !important;
-                    backdrop-filter: blur(24px) saturate(120%) !important;
-                    -webkit-backdrop-filter: blur(24px) saturate(120%) !important;
-                }
-                .upgrade-modal-panel > div:first-child {
-                    border-bottom-color: rgba(255, 255, 255, 0.05) !important;
-                }
                 .sidebar.collapsed {
                     width: var(--sidebar-dock-width) !important;
                 }

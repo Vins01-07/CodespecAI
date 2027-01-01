@@ -607,7 +607,6 @@ function ArchitectureGraphInner({
                     showMinimap={showMinimap}
                     onToggleMinimap={() => setShowMinimap((prev) => !prev)}
                     onAutoLayout={handleAutoLayout}
-                    hasSelection={Boolean(selectedNode)}
                 />
             </div>
 

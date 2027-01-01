@@ -4,7 +4,6 @@ import Badge from "../common/Badge";
 
 function UpdateSuggestion({ suggestion, onApply }) {
     const [copied, setCopied] = useState(false);
-    const [applied, setApplied] = useState(false);
 
     if (!suggestion) return null;
 
@@ -17,7 +16,6 @@ function UpdateSuggestion({ suggestion, onApply }) {
     };
 
     const handleApply = () => {
-        setApplied(true);
         if (onApply) {
             onApply(suggestion);
         }
@@ -93,21 +91,13 @@ function UpdateSuggestion({ suggestion, onApply }) {
                 <div className="sug-footer-actions">
                     <button
                         type="button"
-                        className={`sug-apply-btn ${applied ? "applied" : ""}`}
+                        className="sug-apply-btn applied"
                         onClick={handleApply}
-                        disabled={applied}
+                        disabled
+                        title="Backend apply endpoint is not yet implemented"
                     >
-                        {applied ? (
-                            <>
-                                <Check size={12} />
-                                <span>Applied to Spec</span>
-                            </>
-                        ) : (
-                            <>
-                                <ArrowUpRight size={12} />
-                                <span>Apply Update</span>
-                            </>
-                        )}
+                        <ArrowUpRight size={12} />
+                        <span>Apply Unavailable (Not Implemented)</span>
                     </button>
                 </div>
             </div>
