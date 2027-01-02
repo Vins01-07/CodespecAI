@@ -75,9 +75,10 @@
     /* Dimensions & Layout */
     --sidebar-width: 250px;
     --sidebar-dock-width: 72px;
-    --topbar-height: 64px;
-    --content-padding: 24px;
-    --card-gap: 16px;
+    --topbar-height: 56px;
+    --content-padding: 20px;
+    --page-top-gap: 18px;
+    --card-gap: 14px;
 
     /* Radii */
     --border-radius: 16px;

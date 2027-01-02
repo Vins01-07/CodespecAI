@@ -198,18 +198,6 @@ function Ingestion() {
     if (!displayRepo) {
         return (
             <div className="ingestion-page-container">
-                <header className="ing-page-header">
-                    <div className="header-info">
-                        <div className="title-row">
-                            <div className="header-icon-wrap"><Upload size={20} /></div>
-                            <h1 className="header-title">Ingestion &amp; <span className="route-title-accent">Processing</span></h1>
-                        </div>
-                        <p className="header-desc">
-                            Codebase health, architectural topology &amp; continuous insights
-                        </p>
-                    </div>
-                </header>
-
                 <Card>
                     <div style={{ padding: "12px" }}>
                         <EmptyState
@@ -237,20 +225,8 @@ function Ingestion() {
 
     return (
         <div className="ingestion-page-container">
-            {/* â”€â”€â”€ Header â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
-            <header className="ing-page-header">
-                <div className="header-info">
-                    <div className="title-row">
-                        <div className="icon-accent icon-accent--violet"><Upload size={20} /></div>
-                        <h1 className="header-title">Ingestion &amp; <span className="route-title-accent">Processing</span></h1>
-                    </div>
-                    <p className="header-desc">
-                        Codebase health, architectural topology &amp; continuous insights
-                    </p>
-                </div>
-
-                {/* Repository selector if multiple processing repos */}
-                {processingRepos.length > 1 && (
+            {processingRepos.length > 1 && (
+                <div className="ing-page-toolbar">
                     <div className="repo-selector-wrap">
                         <select
                             className="repo-selector"
@@ -259,13 +235,13 @@ function Ingestion() {
                         >
                             {processingRepos.map((r) => (
                                 <option key={r.id} value={r.id}>
-                                    {r.name} â€” {r.status}
+                                    {r.name} — {r.status}
                                 </option>
                             ))}
                         </select>
                     </div>
-                )}
-            </header>
+                </div>
+            )}
 
             {/* â”€â”€â”€ Current Repository Card â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
             <Card className="ing-repo-card cs-card--teal">
@@ -659,15 +635,11 @@ const ingestionStyles = `
         margin: 0 auto;
     }
 
-    /* Header */
-    .ing-page-header {
+    .ing-page-toolbar {
         display: flex;
         align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 14px;
-        padding-bottom: 12px;
-        border-bottom: 1px solid var(--card-border);
+        justify-content: flex-end;
+        gap: 8px;
     }
     .header-info {
         display: flex;

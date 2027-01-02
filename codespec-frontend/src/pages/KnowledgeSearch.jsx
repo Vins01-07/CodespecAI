@@ -84,23 +84,15 @@ function KnowledgeSearch() {
 
     return (
         <div className="search-page-container">
-            {/* Header matching reference "Codebase Search" */}
-            <div className="search-page-header">
-                <div>
-                    <h1 className="page-header-title">Codebase <span className="route-title-accent">Search</span></h1>
-                    <p className="page-header-subtitle">
-                        Codebase health, architectural topology & continuous insights
-                    </p>
-                </div>
-
-                {currentRepo && (
+            {currentRepo && (
+                <div className="search-page-toolbar">
                     <div className="active-repo-pill font-mono">
                         <FolderGit2 size={13} style={{ color: "var(--bright-red)" }} />
                         <span>{currentRepo.name}</span>
                         <Badge variant="primary">{currentRepo.branch || "main"}</Badge>
                     </div>
-                )}
-            </div>
+                </div>
+            )}
 
             {/* Search Input Bar */}
             <SearchBar
@@ -254,12 +246,11 @@ function KnowledgeSearch() {
                     max-width: 1600px;
                     margin: 0 auto;
                 }
-                .search-page-header {
+                .search-page-toolbar {
                     display: flex;
                     align-items: center;
-                    justify-content: space-between;
-                    flex-wrap: wrap;
-                    gap: 12px;
+                    justify-content: flex-end;
+                    gap: 8px;
                 }
                 .active-repo-pill {
                     display: flex;

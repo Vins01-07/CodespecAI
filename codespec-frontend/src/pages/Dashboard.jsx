@@ -175,34 +175,22 @@ function Dashboard() {
 
     return (
         <div className="dashboard-container">
-            <div className="dashboard-header-banner">
-                <div className="dashboard-header-left">
-                    <h1 className="page-header-title">
-                        <span className="dash-white">Dash</span>
-                        <span className="dash-crimson">board</span>
-                    </h1>
-                    <span className="page-header-subtitle">
-                        Live repository catalog, AST graph topology &amp; backend health
+            <div className="dashboard-toolbar">
+                <button
+                    className="filter-pill-btn"
+                    type="button"
+                    onClick={cycleScope}
+                    title="Cycle metric filter scope"
+                >
+                    <Filter size={13} />
+                    <span>
+                        {metricScope === "all"
+                            ? "All Metrics"
+                            : metricScope === "graph"
+                            ? "Graph Only"
+                            : "Tasks & Repos"}
                     </span>
-                </div>
-
-                <div className="dashboard-header-right">
-                    <button
-                        className="filter-pill-btn"
-                        type="button"
-                        onClick={cycleScope}
-                        title="Cycle metric filter scope"
-                    >
-                        <Filter size={13} />
-                        <span>
-                            {metricScope === "all"
-                                ? "All Metrics"
-                                : metricScope === "graph"
-                                ? "Graph Only"
-                                : "Tasks & Repos"}
-                        </span>
-                    </button>
-                </div>
+                </button>
             </div>
 
             <RepositoryCard repository={activeRepository} />
@@ -255,34 +243,12 @@ function Dashboard() {
                     max-width: 1600px;
                     margin: 0 auto;
                 }
-                .dashboard-header-banner {
+                .dashboard-toolbar {
                     display: flex;
                     align-items: center;
-                    justify-content: space-between;
-                    margin-bottom: 14px;
-                    flex-wrap: wrap;
-                    gap: 12px;
-                }
-                .dashboard-header-left {
-                    display: flex;
-                    flex-direction: column;
-                    gap: 2px;
-                }
-                .dash-white {
-                    color: #F5F5F7;
-                    font-size: inherit;
-                    font-weight: 800;
-                }
-                .dash-crimson {
-                    color: #FF3548;
-                    font-size: inherit;
-                    font-weight: 800;
-                    text-shadow: 0 0 16px rgba(255, 53, 72, 0.4);
-                }
-                .dashboard-header-right {
-                    display: flex;
-                    align-items: center;
-                    gap: 10px;
+                    justify-content: flex-end;
+                    margin-bottom: 10px;
+                    gap: 8px;
                 }
             `}</style>
         </div>

@@ -83,41 +83,15 @@ function Architecture() {
             style={{
                 display: "flex",
                 flexDirection: "column",
-                gap: "16px",
+                gap: "14px",
                 width: "100%",
                 maxWidth: "1600px",
                 margin: "0 auto",
-                height: "calc(100vh - var(--topbar-height) - (var(--content-padding) * 2))",
+                height: "calc(100vh - var(--topbar-height) - var(--page-top-gap) - var(--content-padding))",
             }}
         >
-            {/* Header Section */}
-            <div
-                style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    justifyContent: "space-between",
-                    flexWrap: "wrap",
-                    gap: "14px",
-                    borderBottom: "1px solid var(--card-border)",
-                    paddingBottom: "14px",
-                    flexShrink: 0,
-                }}
-            >
-                <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-                    <div className="icon-accent icon-accent--violet">
-                        <Network size={18} strokeWidth={2} />
-                    </div>
-                    <div>
-                        <h1 className="premium-page-title">
-                            System <span className="route-title-accent">Architecture</span>
-                        </h1>
-                        <p className="premium-page-subtitle">
-                            Codebase health, architectural topology & continuous insights.
-                        </p>
-                    </div>
-                </div>
-
-                <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+            <div className="arch-page-toolbar" style={{ flexShrink: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                     {/* Repository Selector */}
                     {repositories.length > 0 && (
                         <div
@@ -187,6 +161,7 @@ function Architecture() {
                             height: "34px",
                             padding: "0 14px",
                             fontSize: "12px",
+                            borderRadius: "var(--radius-sm)",
                             opacity: isLoading ? 0.7 : 1,
                         }}
                     >

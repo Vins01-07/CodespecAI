@@ -1265,3 +1265,98 @@ input, textarea, select {
 .repository-list, .documentation-list, .search-results, .result-list {
     gap: 12px !important;
 }
+
+/* Flush shell grid & unified toolbar rhythm */
+.sidebar {
+    top: 0 !important;
+    left: 0 !important;
+    bottom: 0 !important;
+    width: var(--sidebar-width) !important;
+    border-radius: 0 !important;
+    border-top: 0 !important;
+    border-left: 0 !important;
+    border-bottom: 0 !important;
+}
+
+.sidebar.collapsed {
+    width: var(--sidebar-dock-width) !important;
+    border-radius: 0 !important;
+}
+
+.sidebar-brand {
+    height: var(--topbar-height) !important;
+    min-height: var(--topbar-height) !important;
+    padding: 0 16px !important;
+    box-sizing: border-box;
+}
+
+.main-shell {
+    margin-left: var(--sidebar-width) !important;
+    width: calc(100% - var(--sidebar-width)) !important;
+    padding: 0 !important;
+}
+
+.app-shell.sidebar-collapsed .main-shell {
+    margin-left: var(--sidebar-dock-width) !important;
+    width: calc(100% - var(--sidebar-dock-width)) !important;
+}
+
+.topbar {
+    height: var(--topbar-height) !important;
+    min-height: var(--topbar-height) !important;
+    padding: 0 var(--content-padding) !important;
+    margin: 0 !important;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    box-sizing: border-box;
+}
+
+.page-content {
+    padding: var(--page-top-gap) var(--content-padding) var(--content-padding) !important;
+    margin: 0 !important;
+}
+
+.dashboard-container,
+.repository-page-container,
+.ingestion-page-container,
+.search-page-container,
+.doc-page-container {
+    gap: 14px !important;
+}
+
+.dashboard-toolbar,
+.repo-page-toolbar,
+.ing-page-toolbar,
+.search-page-toolbar,
+.doc-top-toolbar,
+.arch-page-toolbar,
+.dep-page-toolbar,
+.impact-page-toolbar {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: flex-end !important;
+    gap: 8px !important;
+    width: 100% !important;
+    min-height: 36px !important;
+    height: 36px !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    box-sizing: border-box;
+}
+
+.dashboard-container .repo-header-card {
+    margin-bottom: 0 !important;
+}
+
+@media (max-width: 860px) {
+    .main-shell,
+    .app-shell.sidebar-collapsed .main-shell {
+        margin-left: 0 !important;
+        width: 100% !important;
+    }
+    .topbar {
+        padding: 0 16px !important;
+    }
+    .page-content {
+        padding: 0 16px 16px !important;
+    }
+}

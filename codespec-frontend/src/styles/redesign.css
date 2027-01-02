@@ -30,36 +30,36 @@ body {
     display: flex;
     flex-direction: column;
     min-width: 0;
-    margin-left: calc(var(--sidebar-width) + 24px);
-    padding-right: 18px;
-    padding-bottom: 24px;
+    margin-left: var(--sidebar-width);
+    padding-right: 0;
+    padding-bottom: 0;
     transition: margin-left var(--duration-normal) var(--ease-out-expo);
 }
 
 .app-shell.sidebar-collapsed .main-shell {
-    margin-left: calc(var(--sidebar-dock-width) + 24px);
+    margin-left: var(--sidebar-dock-width);
 }
 
 @media (max-width: 860px) {
     .main-shell {
         margin-left: 0 !important;
-        padding-right: 12px;
-        padding-left: 12px;
+        padding-right: 0;
+        padding-left: 0;
     }
 }
 
 .page-content {
     flex: 1;
-    padding-top: 18px;
+    padding: var(--page-top-gap) var(--content-padding) var(--content-padding);
     width: 100%;
 }
 
-/* ─── Sidebar (Floating Sleek Black Dock) ────────────────────────────────── */
+/* ─── Sidebar (Flush Dock) ───────────────────────────────────────────────── */
 .sidebar {
     position: fixed;
-    top: 14px;
-    left: 14px;
-    bottom: 14px;
+    top: 0;
+    left: 0;
+    bottom: 0;
     width: var(--sidebar-width);
     display: flex;
     flex-direction: column;
@@ -324,18 +324,18 @@ body {
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
     border: none !important;
-    border-bottom: none !important;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08) !important;
     box-shadow: none !important;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 4px;
+    padding: 0 var(--content-padding);
     position: sticky;
     top: 0;
     z-index: 50;
     border-radius: 0 !important;
-    margin-top: 12px;
-    margin-bottom: 4px;
+    margin-top: 0;
+    margin-bottom: 0;
 }
 
 .topbar-left {

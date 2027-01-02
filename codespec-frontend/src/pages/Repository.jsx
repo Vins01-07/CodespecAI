@@ -33,35 +33,25 @@ function Repository() {
 
     return (
         <div className="repository-page-container">
-            {/* Header Area matching screenshot "Repo List" */}
-            <header className="repo-page-header">
-                <div className="header-info">
-                    <h1 className="page-header-title">Repo <span className="route-title-accent">List</span></h1>
-                    <p className="page-header-subtitle">
-                        Codebase health, architectural topology & continuous insights
-                    </p>
-                </div>
+            <div className="repo-page-toolbar">
+                <button
+                    className="filter-pill-btn"
+                    type="button"
+                    onClick={fetchRepositories}
+                    disabled={isLoading}
+                >
+                    <RefreshCw size={13} className={isLoading ? "animate-spin" : ""} />
+                    <span>Refresh</span>
+                </button>
 
-                <div className="header-actions">
-                    <button
-                        className="filter-pill-btn"
-                        type="button"
-                        onClick={fetchRepositories}
-                        disabled={isLoading}
-                    >
-                        <RefreshCw size={13} className={isLoading ? "animate-spin" : ""} />
-                        <span>Refresh</span>
-                    </button>
-
-                    <Button
-                        variant="primary"
-                        icon={Plus}
-                        onClick={() => setIsAddModalOpen(true)}
-                    >
-                        New Repository
-                    </Button>
-                </div>
-            </header>
+                <Button
+                    variant="primary"
+                    icon={Plus}
+                    onClick={() => setIsAddModalOpen(true)}
+                >
+                    New Repository
+                </Button>
+            </div>
 
             {error && (
                 <div
@@ -155,17 +145,12 @@ function Repository() {
                     max-width: 1600px;
                     margin: 0 auto;
                 }
-                .repo-page-header {
+                .repo-page-toolbar {
                     display: flex;
                     align-items: center;
-                    justify-content: space-between;
-                    flex-wrap: wrap;
-                    gap: 12px;
-                }
-                .header-actions {
-                    display: flex;
-                    align-items: center;
-                    gap: 10px;
+                    justify-content: flex-end;
+                    gap: 8px;
+                    padding: 0;
                 }
                 .repo-stats-bar {
                     display: grid;

@@ -238,37 +238,11 @@ function Dependencies() {
                 width: "100%",
                 maxWidth: "1600px",
                 margin: "0 auto",
-                height: "calc(100vh - var(--topbar-height) - (var(--content-padding) * 2))",
+                height: "calc(100vh - var(--topbar-height) - var(--page-top-gap) - var(--content-padding))",
             }}
         >
-            {/* Header Section */}
-            <div
-                style={{
-                    display: "flex",
-                    alignItems: "flex-start",
-                    justifyContent: "space-between",
-                    flexWrap: "wrap",
-                    gap: "12px",
-                    borderBottom: "1px solid var(--card-border)",
-                    paddingBottom: "12px",
-                    flexShrink: 0,
-                }}
-            >
-                <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-                    <div className="icon-accent icon-accent--violet" style={{ width: "42px", height: "42px" }}>
-                        <Share2 size={20} strokeWidth={2.2} />
-                    </div>
-                    <div>
-                        <h1 className="premium-page-title">
-                            Codebase <span className="route-title-accent">Dependencies</span>
-                        </h1>
-                        <p className="premium-page-subtitle">
-                            Codebase health, architectural topology & continuous insights.
-                        </p>
-                    </div>
-                </div>
-
-                <div style={{ display: "flex", alignItems: "center", gap: "10px", flexWrap: "wrap" }}>
+            <div className="dep-page-toolbar" style={{ flexShrink: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                     {/* Repository Selector */}
                     {repositories.length > 0 && (
                         <div
@@ -335,9 +309,10 @@ function Dependencies() {
                         title="Reload dependency data"
                         disabled={isLoading}
                         style={{
-                            height: "30px",
-                            padding: "0 10px",
+                            height: "34px",
+                            padding: "0 14px",
                             fontSize: "12px",
+                            borderRadius: "var(--radius-sm)",
                             opacity: isLoading ? 0.7 : 1,
                         }}
                     >
@@ -378,8 +353,6 @@ function Dependencies() {
                         <span style={{ color: "var(--text-muted)", fontSize: "12px" }}>Components</span>
                     </div>
 
-                    <span style={{ color: "rgba(255,255,255,0.15)" }}>â€¢</span>
-
                     <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                         <div className="icon-accent icon-accent--cyan" style={{ width: "26px", height: "26px", borderRadius: "8px" }}>
                             <Share2 size={13} strokeWidth={2.2} />
@@ -389,8 +362,6 @@ function Dependencies() {
                         </span>
                         <span style={{ color: "var(--text-muted)", fontSize: "12px" }}>Relationships</span>
                     </div>
-
-                    <span style={{ color: "rgba(255,255,255,0.15)" }}>â€¢</span>
 
                     <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                         <div className="icon-accent icon-accent--green" style={{ width: "26px", height: "26px", borderRadius: "8px" }}>

@@ -209,18 +209,7 @@ function Documentation() {
 
     return (
         <div className="doc-page-container">
-            {/* Top Page Header Banner */}
-            <header className="doc-top-banner">
-                <div className="doc-top-title-group">
-                    <h1 className="doc-page-title">
-                        <span className="title-white">Git </span>
-                        <span className="title-red">Docs</span>
-                    </h1>
-                    <span className="doc-page-subtitle">
-                        Codebase specifications, architectural topology &amp; continuous AST sync
-                    </span>
-                </div>
-
+            <div className="doc-top-toolbar">
                 <div className="doc-top-controls">
                     {/* Repository Selector */}
                     {currentRepo && (
@@ -255,7 +244,7 @@ function Documentation() {
                         <span>{isSyncing ? "Syncing AST..." : "Rescan Docs"}</span>
                     </button>
                 </div>
-            </header>
+            </div>
 
             {/* Metrics Status Strip */}
             <section className="doc-metrics-strip" aria-label="Documentation Health">
@@ -542,33 +531,17 @@ function Documentation() {
                     width: 100%;
                     max-width: 1600px;
                     margin: 0 auto;
-                    gap: 16px;
+                    gap: 14px;
                 }
 
-                /* Top Banner */
-                .doc-top-banner {
+                .doc-top-toolbar {
                     display: flex;
                     align-items: center;
-                    justify-content: space-between;
-                    flex-wrap: wrap;
-                    gap: 12px;
-                }
-
-                .doc-top-title-group {
-                    display: flex;
-                    flex-direction: column;
-                    gap: 2px;
-                }
-
-                .doc-page-title {
+                    justify-content: flex-end;
+                    gap: 8px;
+                    width: 100%;
+                    height: 36px;
                     margin: 0;
-                    font-size: 26px;
-                    font-weight: 800;
-                    letter-spacing: -0.5px;
-                }
-
-                .title-white {
-                    color: #F5F5F7;
                 }
 
                 .title-red {

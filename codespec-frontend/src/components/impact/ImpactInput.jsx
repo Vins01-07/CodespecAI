@@ -177,6 +177,7 @@ export function ImpactInput({
             <style>{`
                 .impact-input-card {
                     padding: 16px 18px;
+                    margin-top: 0;
                     margin-bottom: 0;
                 }
                 .impact-form {
