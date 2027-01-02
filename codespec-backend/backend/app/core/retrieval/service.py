@@ -71,6 +71,9 @@ _NAMED_COMPONENT_TARGET_RE = re.compile(
     r"\bcomponent(?:\s+named)?\s+(?:`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))",
     re.I,
 )
+_TRAILING_COMPONENT_TARGET_RE = re.compile(
+    r"(?:`([^`]+)`|\b([A-Z][A-Za-z0-9_$]*))\s+component\b",
+)
 
 
 class RetrievalUnavailable(RuntimeError):
@@ -100,6 +103,13 @@ def _complete_component_flow_name(query: str) -> str | None:
     component_target = _NAMED_COMPONENT_TARGET_RE.search(query)
     if component_target:
         quoted_name, unquoted_name = component_target.groups()
+        name = quoted_name or unquoted_name
+        if name and name.casefold() not in {"execution", "flow", "calls", "chain"}:
+            return name
+
+    trailing_target = _TRAILING_COMPONENT_TARGET_RE.search(query)
+    if trailing_target:
+        quoted_name, unquoted_name = trailing_target.groups()
         name = quoted_name or unquoted_name
         if name and name.casefold() not in {"execution", "flow", "calls", "chain"}:
             return name
@@ -407,13 +417,36 @@ class HybridRetrievalService:
                     if fe_seeds:
                         seed_ids = fe_seeds
 
+            component_seed_ids: list[str] = []
+            focused_symbol_mode = False
             if component_flow_name:
                 component_lookup = getattr(
                     self.graph_retriever, "find_component_function_ids", None
                 )
                 if callable(component_lookup):
-                    component_seed_ids = component_lookup(repo_url, component_flow_name)
-                    seed_ids = list(dict.fromkeys(component_seed_ids))
+                    component_seed_ids = list(
+                        dict.fromkeys(component_lookup(repo_url, component_flow_name))
+                    )
+                    seed_ids = list(component_seed_ids)
+            elif (
+                call_chain_mode
+                and len(explicit_symbols) == 1
+                and authoritative_seed_ids
+                and execution_scope is None
+                and not is_indexing_ingestion_query(query)
+            ):
+                # For focused symbol execution-flow queries (e.g. handleClose),
+                # include nested descendant callbacks defined inside the resolved symbol.
+                focused_symbol_mode = True
+                descendant_lookup = getattr(
+                    self.graph_retriever, "find_descendant_function_ids", None
+                )
+                if callable(descendant_lookup):
+                    descendant_ids = list(
+                        dict.fromkeys(descendant_lookup(repo_url, seed_ids, limit=100))
+                    )
+                    if descendant_ids:
+                        seed_ids = list(dict.fromkeys([*seed_ids, *descendant_ids]))
 
             if graph_depth > 0 and call_chain_mode:
                 if execution_scope == "semantic_indexing" and not allow_incoming_calls:
@@ -526,10 +559,25 @@ class HybridRetrievalService:
                     if entity_id
                 )
             )
+            scoped_member_ids: list[str] = (
+                list(component_seed_ids)
+                if component_seed_ids
+                else (list(seed_ids) if focused_symbol_mode else [])
+            )
+            chunk_lookup_ids = list(dict.fromkeys([*scoped_member_ids, *graph_entity_ids]))
             graph_hits = self.vector_store.get_chunks_for_entities(
-                repo_id, graph_entity_ids, limit=top_k * 20
+                repo_id, chunk_lookup_ids, limit=max(top_k * 20, len(chunk_lookup_ids) * 4, 20)
             )
             graph_hits = filter_readme_hits(graph_hits, query)
+
+            entity_metadata_by_id: dict[str, dict] = {}
+            metadata_lookup = getattr(self.graph_retriever, "get_entity_metadata", None)
+            if scoped_member_ids and callable(metadata_lookup):
+                meta_target_ids = list(dict.fromkeys([*scoped_member_ids, *graph_entity_ids]))
+                for row in metadata_lookup(repo_url, meta_target_ids):
+                    eid = str(row.get("entity_id") or "")
+                    if eid:
+                        entity_metadata_by_id[eid] = row
 
             impl_lookup_symbols: list[str] = []
             impl_hits: list[VectorHit] = []
@@ -825,6 +873,30 @@ class HybridRetrievalService:
                 seen_locations.add(loc_key)
             deduped_ordered.append(candidate)
         ordered = deduped_ordered
+        scoped_member_set = set(scoped_member_ids)
+        strictly_scope_candidates = bool(component_seed_ids) or (
+            bool(focused_symbol_mode)
+            and bool(scoped_member_set)
+            and (
+                not graph_evidence
+                or all(is_frontend_path(eid) for eid in scoped_member_set)
+            )
+        )
+        if strictly_scope_candidates:
+            allowed_entity_ids = set(scoped_member_set)
+            for ev in graph_evidence:
+                if ev.entity_id:
+                    allowed_entity_ids.add(ev.entity_id)
+                for path_eid in ev.path.entity_ids:
+                    if path_eid:
+                        allowed_entity_ids.add(path_eid)
+            scoped_candidates = [
+                candidate
+                for candidate in ordered
+                if str(candidate["payload"].get("entity_id") or "") in allowed_entity_ids
+            ]
+            if scoped_candidates:
+                ordered = scoped_candidates
         # For implementation-focused semantic-indexing queries, select at most one chunk
         # per distinct symbol in the primary pass so multi-chunk symbols (e.g., long embed_texts
         # or upsert bodies) cannot starve other implementation stages within effective_top_k.
@@ -897,8 +969,94 @@ class HybridRetrievalService:
                     primary_candidate["upsert_continuation_merged"] = True
                     overflow = [cand for cand in overflow if cand["point_id"] not in merged_ids]
             ordered = primary_impl + overflow
-        selected_candidates = ordered[:top_k]
-        truncated = len(ordered) > top_k
+        if component_seed_ids and ordered:
+            # Group chunks by entity_id so every verified component member is represented
+            # even when top_k is smaller than the number of component members, and merge
+            # adjacent/overlapping chunks of the same entity cleanly.
+            member_order = {eid: idx for idx, eid in enumerate(component_seed_ids)}
+            ordered.sort(
+                key=lambda cand: (
+                    member_order.get(str(cand["payload"].get("entity_id") or ""), len(member_order)),
+                    int(cand["payload"].get("start_line") or 0),
+                    int(cand["payload"].get("end_line") or 0),
+                    cand["point_id"],
+                )
+            )
+            primary_members: list[dict] = []
+            member_overflow: list[dict] = []
+            chunks_by_entity: dict[str, list[dict]] = defaultdict(list)
+            seen_member_ids: set[str] = set()
+            for cand in ordered:
+                eid = str(cand["payload"].get("entity_id") or "")
+                chunks_by_entity[eid].append(cand)
+                if eid in member_order and eid not in seen_member_ids:
+                    seen_member_ids.add(eid)
+                    primary_members.append(cand)
+                else:
+                    member_overflow.append(cand)
+            merged_member_ids: set[str] = set()
+            for primary_cand in primary_members:
+                p_payload = dict(primary_cand["payload"])
+                eid = str(p_payload.get("entity_id") or "")
+                siblings = sorted(
+                    chunks_by_entity.get(eid, []),
+                    key=lambda c: (
+                        int(c["payload"].get("start_line") or 0),
+                        int(c["payload"].get("end_line") or 0),
+                        c["point_id"],
+                    ),
+                )
+                if len(siblings) > 1:
+                    merged_text = str(siblings[0]["payload"].get("text") or "")
+                    merged_start = int(siblings[0]["payload"].get("start_line") or 0)
+                    merged_end = int(siblings[0]["payload"].get("end_line") or 0)
+                    for sib in siblings[1:]:
+                        s_start = int(sib["payload"].get("start_line") or 0)
+                        s_end = int(sib["payload"].get("end_line") or 0)
+                        if s_start <= merged_end + 1 and s_end > merged_end:
+                            merged_text = self._merge_overlapping_text(
+                                merged_text, str(sib["payload"].get("text") or "")
+                            )
+                            merged_end = s_end
+                            merged_member_ids.add(sib["point_id"])
+                        elif s_start <= merged_end and s_end <= merged_end:
+                            merged_member_ids.add(sib["point_id"])
+                    if merged_end > int(p_payload.get("end_line") or 0) or merged_start < int(p_payload.get("start_line") or 0):
+                        p_payload["text"] = merged_text
+                        p_payload["start_line"] = merged_start
+                        p_payload["end_line"] = merged_end
+                        primary_cand["payload"] = p_payload
+            remaining_overflow = [
+                cand for cand in member_overflow if cand["point_id"] not in merged_member_ids
+            ]
+            ordered = primary_members + remaining_overflow
+            effective_top_k = max(top_k, len(primary_members))
+            selected_candidates = ordered[:effective_top_k]
+            truncated = len(ordered) > effective_top_k
+        elif focused_symbol_mode and scoped_member_set and ordered:
+            # Ensure resolved target symbol and its nested descendant callbacks appear first,
+            # while preserving the call-chain depth ordering of all remaining graph entities.
+            member_order = {eid: idx for idx, eid in enumerate(scoped_member_ids)}
+            primary_focused_by_id: dict[str, dict] = {}
+            focused_overflow: list[dict] = []
+            for cand in ordered:
+                eid = str(cand["payload"].get("entity_id") or "")
+                if eid in member_order and eid not in primary_focused_by_id:
+                    primary_focused_by_id[eid] = cand
+                else:
+                    focused_overflow.append(cand)
+            primary_focused = [
+                primary_focused_by_id[eid]
+                for eid in scoped_member_ids
+                if eid in primary_focused_by_id
+            ]
+            ordered = primary_focused + focused_overflow
+            effective_top_k = max(top_k, len(primary_focused))
+            selected_candidates = ordered[:effective_top_k]
+            truncated = len(ordered) > effective_top_k
+        else:
+            selected_candidates = ordered[:top_k]
+            truncated = len(ordered) > top_k
         context_items: list[ContextItem] = []
         if impl_mode:
             non_empty_entries: list[tuple[dict, str, bool]] = []
@@ -964,6 +1122,22 @@ class HybridRetrievalService:
                 )
                 for idx, (candidate, source_text, is_primary) in enumerate(non_empty_entries)
             ]
+        elif component_seed_ids or focused_symbol_mode:
+            non_empty_candidates: list[tuple[dict, str]] = []
+            for candidate in selected_candidates:
+                source_text = str(candidate["payload"].get("text", ""))
+                if not source_text:
+                    truncated = True
+                    continue
+                non_empty_candidates.append((candidate, source_text))
+            allocations = self._allocate_context_budgets(
+                [len(source_text) for _, source_text in non_empty_candidates],
+                max_context_chars,
+            )
+            budget_entries = [
+                (candidate, source_text, alloc)
+                for (candidate, source_text), alloc in zip(non_empty_candidates, allocations)
+            ]
         else:
             remaining_chars = max_context_chars
             budget_entries = []
@@ -981,6 +1155,8 @@ class HybridRetrievalService:
                 truncated = True
                 continue
             payload = candidate["payload"]
+            entity_id = str(payload.get("entity_id", ""))
+            meta = entity_metadata_by_id.get(entity_id, {})
             content_truncated = len(source_text) > allocated
             bounded_text = source_text[:allocated] if content_truncated else source_text
             context_items.append(
@@ -988,7 +1164,7 @@ class HybridRetrievalService:
                     chunk_id=candidate["point_id"],
                     repository_id=repo_id,
                     file_path=str(payload.get("file_path", "")),
-                    entity_id=str(payload.get("entity_id", "")),
+                    entity_id=entity_id,
                     entity_name=str(payload.get("entity_name", "")),
                     entity_type=str(payload.get("entity_type", "")),
                     language=str(payload.get("language", "")),
@@ -1002,6 +1178,21 @@ class HybridRetrievalService:
                     fusion_rank=len(context_items) + 1,
                     graph_paths=candidate.get("graph_paths", []),
                     content_truncated=content_truncated,
+                    parent_function=(
+                        str(meta["parent_function"])
+                        if meta.get("parent_function") is not None
+                        else None
+                    ),
+                    entity_start_line=(
+                        int(meta["line_start"])
+                        if meta.get("line_start") is not None
+                        else None
+                    ),
+                    entity_end_line=(
+                        int(meta["line_end"])
+                        if meta.get("line_end") is not None
+                        else None
+                    ),
                 )
             )
             truncated = truncated or content_truncated

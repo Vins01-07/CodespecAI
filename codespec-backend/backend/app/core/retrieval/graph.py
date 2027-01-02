@@ -107,10 +107,7 @@ class Neo4jGraphRetriever:
             })
             WHERE member.id = $component_id
                OR member.parent_function = $component_name
-               OR (
-                    member.parent_function IS NULL
-                    AND member.id STARTS WITH ($component_id + '::')
-               )
+               OR member.id STARTS WITH ($component_id + '::')
             RETURN member.id AS entity_id
             ORDER BY member.line_start, member.id
         """
@@ -151,6 +148,84 @@ class Neo4jGraphRetriever:
                 if record.get("entity_id")
             )
         )
+
+    def find_descendant_function_ids(
+        self, repo_url: str, entity_ids: list[str], limit: int = 100
+    ) -> list[str]:
+        """Return repository- and file-scoped nested functions belonging to any parent entity."""
+        parents = list(dict.fromkeys(eid.strip() for eid in entity_ids if eid and eid.strip()))
+        if not repo_url.strip() or not parents:
+            return []
+        result_limit = min(max(limit, 1), 200)
+        query = """
+            MATCH (parent:Function {repo_url: $repo_url})
+            WHERE parent.id IN $parent_ids
+              AND parent.file_path IS NOT NULL
+            MATCH (member:Function {
+                repo_url: $repo_url,
+                file_path: parent.file_path
+            })
+            WHERE member.id = parent.id
+               OR member.id STARTS WITH (parent.id + '::')
+            RETURN DISTINCT member.id AS entity_id,
+                            member.line_start AS line_start
+            ORDER BY member.line_start, entity_id
+            LIMIT $limit
+        """
+        try:
+            with self._session_factory() as session:
+                records = list(
+                    session.run(
+                        query,
+                        repo_url=repo_url,
+                        parent_ids=parents,
+                        limit=result_limit,
+                    )
+                )
+        except Exception as exc:
+            logger.warning("Graph descendant lookup failed (%s)", type(exc).__name__)
+            raise GraphRetrievalError("Graph descendant lookup failed") from exc
+        return list(
+            dict.fromkeys(
+                str(record.get("entity_id"))
+                for record in records
+                if record.get("entity_id")
+            )
+        )
+
+    def get_entity_metadata(
+        self, repo_url: str, entity_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        """Return repository-scoped metadata (range, parent_function) for exact entity IDs."""
+        targets = list(dict.fromkeys(eid.strip() for eid in entity_ids if eid and eid.strip()))
+        if not repo_url.strip() or not targets:
+            return []
+        query = """
+            MATCH (node {repo_url: $repo_url})
+            WHERE (node:Function OR node:Class)
+              AND node.id IN $entity_ids
+            RETURN node.id AS entity_id,
+                   node.name AS entity_name,
+                   labels(node)[0] AS entity_kind,
+                   node.file_path AS file_path,
+                   node.line_start AS line_start,
+                   node.line_end AS line_end,
+                   node.parent_function AS parent_function
+            ORDER BY node.file_path, node.line_start, node.id
+        """
+        try:
+            with self._session_factory() as session:
+                records = list(
+                    session.run(
+                        query,
+                        repo_url=repo_url,
+                        entity_ids=targets,
+                    )
+                )
+        except Exception as exc:
+            logger.warning("Graph entity metadata lookup failed (%s)", type(exc).__name__)
+            raise GraphRetrievalError("Graph entity metadata lookup failed") from exc
+        return [dict(record) for record in records if record.get("entity_id")]
 
     def expand(
         self,

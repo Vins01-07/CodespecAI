@@ -122,9 +122,29 @@ def build_rag_context_with_evidence(
             continue
         seen_items.add(key)
         symbol = item.entity_name or item.entity_type or "chunk"
+        range_label = f"{item.start_line}-{item.end_line}"
+        full_start = getattr(item, "entity_start_line", None)
+        full_end = getattr(item, "entity_end_line", None)
+        parent_fn = getattr(item, "parent_function", None)
+        is_partial_range = (
+            full_start is not None
+            and full_end is not None
+            and (full_start < item.start_line or full_end > item.end_line)
+        )
+        meta_parts: list[str] = [f"Symbol: {symbol}"]
+        if item.entity_id and (parent_fn or is_partial_range):
+            meta_parts.append(f"Entity ID: {item.entity_id}")
+        if parent_fn:
+            meta_parts.append(f"Parent function: {parent_fn}")
+        if is_partial_range:
+            range_label = (
+                f"{item.start_line}-{item.end_line} "
+                f"(partial chunk of complete entity range {full_start}-{full_end})"
+            )
         prefix = (
-            f"\n\n[SOURCE] {item.file_path}:{item.start_line}-{item.end_line}\n"
-            f"Symbol: {symbol}\n"
+            f"\n\n[SOURCE] {item.file_path}:{range_label}\n"
+            + " | ".join(meta_parts)
+            + "\n"
         )
         suffix = "\n[Retrieved snippet truncated]" if item.content_truncated else ""
         available_text = max(remaining - len(prefix) - len(suffix), 0)
@@ -181,13 +201,19 @@ def build_rag_context_with_evidence(
     source_ranges_by_name: dict[tuple[str, str], tuple[int, int]] = {}
     for item in included_items:
         if item.entity_id:
-            source_ranges_by_entity_id.setdefault(
-                item.entity_id, (item.start_line, item.end_line)
+            prev = source_ranges_by_entity_id.get(item.entity_id)
+            source_ranges_by_entity_id[item.entity_id] = (
+                (item.start_line, item.end_line)
+                if prev is None
+                else (min(prev[0], item.start_line), max(prev[1], item.end_line))
             )
         if item.file_path and item.entity_name:
-            source_ranges_by_name.setdefault(
-                (item.file_path.replace("\\", "/"), item.entity_name),
-                (item.start_line, item.end_line),
+            name_key = (item.file_path.replace("\\", "/"), item.entity_name)
+            prev_name = source_ranges_by_name.get(name_key)
+            source_ranges_by_name[name_key] = (
+                (item.start_line, item.end_line)
+                if prev_name is None
+                else (min(prev_name[0], item.start_line), max(prev_name[1], item.end_line))
             )
 
     graph_lines_truncated = False
@@ -1225,19 +1251,26 @@ def format_verified_execution_flow_explanation(
             if _is_graph_builder_entity(src) or _is_graph_builder_entity(dst):
                 stage_edges["Neo4j graph construction"].append(edge_label)
 
-    verified_stages = [
-        (
-            f"{stage}: {', '.join(dict.fromkeys(edges))}"
-            if edges
-            else f"{stage}: not directly verified in retrieved primary CALLS paths"
+    if detect_execution_flow_scope(question) in {
+        "semantic_indexing",
+        "indexing_ingestion",
+        "graph_construction",
+        "git_ingestion",
+        "zip_ingestion",
+    }:
+        verified_stages = [
+            (
+                f"{stage}: {', '.join(dict.fromkeys(edges))}"
+                if edges
+                else f"{stage}: not directly verified in retrieved primary CALLS paths"
+            )
+            for stage, edges in stage_edges.items()
+        ]
+        lines.append(
+            "- Verified stage CALLS evidence (caller -> callee verbatim): "
+            + "; ".join(verified_stages)
+            + "."
         )
-        for stage, edges in stage_edges.items()
-    ]
-    lines.append(
-        "- Verified stage CALLS evidence (caller -> callee verbatim): "
-        + "; ".join(verified_stages)
-        + "."
-    )
 
     if disconnected_gb_paths:
         gb_hop1 = sum(1 for path in disconnected_gb_paths if path.depth == 1)
@@ -1258,9 +1291,11 @@ def format_verified_execution_flow_explanation(
     return "\n".join(lines)
 
 
-_SYM_TOKEN = r"`?([A-Za-z0-9_./-]+(?:::[A-Za-z0-9_]+|\.[A-Za-z0-9_]+)*)`?"
+_SYM_SEG = r"(?:<anonymous@[0-9]+:[0-9]+>|anonymous@[0-9]+:[0-9]+|[A-Za-z0-9_]+)"
+_SYM_FULL = rf"(?:[A-Za-z0-9_./-]+(?:::{_SYM_SEG})+|{_SYM_SEG}|[A-Za-z0-9_./-]+)"
+_SYM_TOKEN = rf"`?({_SYM_FULL}(?:\.[A-Za-z0-9_]+)*)`?"
 _ARROW_PAIR_RE = re.compile(
-    r"([A-Za-z0-9_./:-]+(?:::[A-Za-z0-9_]+)?)\s*(?:->|→)\s*([A-Za-z0-9_./:-]+(?:::[A-Za-z0-9_]+)?)"
+    rf"({_SYM_FULL})\s*(?:->|→)\s*({_SYM_FULL})"
 )
 _ACTIVE_CALL_PROSE_RE = re.compile(
     rf"{_SYM_TOKEN}\s+(?:directly\s+|then\s+)?(?:calls?|invokes?|triggers?|delegates?\s+to|executes?|performs?|dispatches?|enqueues?|schedules?|starts?|initiates?|launches?)\s+{_SYM_TOKEN}",
@@ -1313,9 +1348,11 @@ _QDRANT_OPS = frozenset(
 def _normalize_claim_symbol(raw: str) -> str:
     cleaned = raw.strip().strip("`.,;:()")
     if "::" in cleaned:
-        return _short_symbol_name(cleaned)
-    if "." in cleaned and not cleaned.endswith(".py"):
-        return cleaned.rsplit(".", 1)[-1]
+        cleaned = _short_symbol_name(cleaned)
+    elif "." in cleaned and not cleaned.endswith(".py"):
+        cleaned = cleaned.rsplit(".", 1)[-1]
+    if cleaned.startswith("anonymous@") and not cleaned.startswith("<"):
+        cleaned = f"<{cleaned}>"
     return cleaned
 _CODE_IDENT_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z0-9_]+)*)`")
 _SNAKE_IDENT_RE = re.compile(r"\b([A-Za-z_]*_[A-Za-z0-9_]+)\b")
@@ -1640,6 +1677,16 @@ def validate_execution_flow_explanation(
     all_node_short_names: set[str] = {
         sym for pair in verified_short_edges for sym in pair
     }
+    source_item_short_names: set[str] = {
+        _normalize_claim_symbol(item.entity_name)
+        for item in source_items
+        if item.entity_name
+    } | {
+        _normalize_claim_symbol(item.entity_id)
+        for item in source_items
+        if item.entity_id
+    }
+    all_known_short_names = all_node_short_names | source_item_short_names
     claimed_pairs: list[tuple[str, str]] = list(_ARROW_PAIR_RE.findall(explanation))
     for src, dst in _ACTIVE_CALL_PROSE_RE.findall(explanation):
         claimed_pairs.append((src, dst))
@@ -1660,8 +1707,20 @@ def validate_execution_flow_explanation(
             if tag not in violations:
                 violations.append(tag)
         elif (
-            s_short in all_node_short_names
-            and d_short in all_node_short_names
+            s_short in all_known_short_names
+            and (
+                d_short in all_known_short_names
+                or d_short.startswith("<anonymous@")
+                or "::" in raw_dst
+            )
+            and (s_short, d_short) not in verified_short_edges
+        ):
+            tag = f"unverified_edge:{s_short}->{d_short}"
+            if tag not in violations:
+                violations.append(tag)
+        elif (
+            d_short in all_known_short_names
+            and (s_short.startswith("<anonymous@") or "::" in raw_src)
             and (s_short, d_short) not in verified_short_edges
         ):
             tag = f"unverified_edge:{s_short}->{d_short}"
@@ -1979,6 +2038,60 @@ def _format_call_chain_summary(
         lines.extend(f"  * {path}" for path in hop3_plus_paths)
     else:
         lines.append("  * None found in retrieved evidence")
+    return "\n".join(lines)
+
+
+def format_no_calls_evidence_report(
+    question: str,
+    source_items: list[ContextItem],
+) -> str:
+    """Build a grounded report when a call-chain query finds no verified CALLS edges."""
+    is_caller_query = bool(_CALLERS_QUERY_RE.search(question))
+    direction_label = "incoming" if is_caller_query else "outgoing"
+    lines: list[str] = ["**STRUCTURE AND OWNERSHIP**"]
+    seen_ids: set[str] = set()
+    structure_lines: list[str] = []
+    partial_notes: list[str] = []
+    for item in source_items:
+        eid = item.entity_id or f"{item.file_path}::{item.entity_name}"
+        if eid in seen_ids:
+            continue
+        seen_ids.add(eid)
+        full_start = getattr(item, "entity_start_line", None)
+        full_end = getattr(item, "entity_end_line", None)
+        parent_fn = getattr(item, "parent_function", None)
+        owner = f", parent_function: `{parent_fn}`" if parent_fn else ""
+        if (
+            full_start is not None
+            and full_end is not None
+            and (full_start < item.start_line or full_end > item.end_line)
+        ):
+            range_desc = f"chunk lines {item.start_line}-{item.end_line} of full entity lines {full_start}-{full_end}"
+            partial_notes.append(
+                f"`{eid}` was retrieved as a partial chunk (lines {item.start_line}-{item.end_line} of {full_start}-{full_end})."
+            )
+        else:
+            range_desc = f"lines {item.start_line}-{item.end_line}"
+        structure_lines.append(f"- `{eid}` ({range_desc}{owner})")
+
+    if structure_lines:
+        lines.extend(structure_lines)
+    else:
+        lines.append("- No matching function entities were retrieved.")
+
+    lines.extend([
+        "",
+        f"**VERIFIED DIRECT {direction_label.upper()} CALLS (HOP 1)**",
+        f"- None found in retrieved Neo4j graph evidence.",
+        "",
+        f"**VERIFIED DEEPER {direction_label.upper()} CALLS (HOP 2+)**",
+        f"- None found in retrieved Neo4j graph evidence.",
+        "",
+        "**EVIDENCE LIMITATIONS**",
+        f"- No verified {direction_label} CALLS edges were found in the indexed Neo4j graph for the retrieved target entities.",
+    ])
+    for note in partial_notes:
+        lines.append(f"- {note}")
     return "\n".join(lines)
 
 

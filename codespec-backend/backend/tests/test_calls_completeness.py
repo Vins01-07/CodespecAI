@@ -78,6 +78,29 @@ class _FakeNeo4jSession:
                 for eid in self.entities_by_repo.get(repo_url, [])
                 if eid.rsplit("::", 1)[-1] in wanted
             ][: kwargs["limit"]]
+        if "parent_ids" in kwargs:
+            parent_ids = set(kwargs["parent_ids"])
+            return [
+                {"entity_id": eid, "line_start": 1}
+                for eid in self.entities_by_repo.get(repo_url, [])
+                if eid in parent_ids
+                or any(eid.startswith(pid + "::") for pid in parent_ids)
+            ][: kwargs["limit"]]
+        if "entity_ids" in kwargs:
+            wanted = set(kwargs["entity_ids"])
+            return [
+                {
+                    "entity_id": eid,
+                    "entity_name": eid.rsplit("::", 1)[-1],
+                    "entity_kind": "Function",
+                    "file_path": eid.split("::", 1)[0],
+                    "line_start": 1,
+                    "line_end": 10,
+                    "parent_function": None,
+                }
+                for eid in self.entities_by_repo.get(repo_url, [])
+                if eid in wanted
+            ]
         source_ids = set(kwargs["source_ids"])
         rel_types = set(kwargs["relationship_types"])
         matched = [

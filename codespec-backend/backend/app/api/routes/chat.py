@@ -27,6 +27,7 @@ from app.core.retrieval.context import (
     build_rag_context_with_evidence,
     format_concise_execution_flow_fallback,
     format_execution_flow_report,
+    format_no_calls_evidence_report,
     format_semantic_indexing_execution_report,
     format_verified_execution_flow_explanation,
     is_semantic_indexing_flow_only_query,
@@ -313,6 +314,15 @@ async def ask(
             truncated=graph_evidence_truncated,
             include_classification=False,
         )
+        if (
+            not execution_flow_report
+            and is_call_chain_query(body.question)
+            and built_context.items
+        ):
+            execution_flow_report = format_no_calls_evidence_report(
+                body.question,
+                built_context.items,
+            )
     generation = None
     if use_semantic_edge_first_report:
         answer = execution_flow_report or _SEMANTIC_INDEXING_NO_PATH_RESPONSE
@@ -457,11 +467,47 @@ async def ask(
                     else truncation_banner
                 )
             if execution_flow_report:
+                structure_lines: list[str] = []
+                if any(
+                    getattr(item, "parent_function", None) is not None
+                    or getattr(item, "entity_start_line", None) is not None
+                    for item in built_context.items
+                ) and "**STRUCTURE AND OWNERSHIP**" not in execution_flow_report:
+                    seen_struct_ids: set[str] = set()
+                    for item in built_context.items:
+                        eid = item.entity_id or f"{item.file_path}::{item.entity_name}"
+                        if eid in seen_struct_ids:
+                            continue
+                        seen_struct_ids.add(eid)
+                        full_start = getattr(item, "entity_start_line", None)
+                        full_end = getattr(item, "entity_end_line", None)
+                        parent_fn = getattr(item, "parent_function", None)
+                        owner = f", parent_function: `{parent_fn}`" if parent_fn else ""
+                        if (
+                            full_start is not None
+                            and full_end is not None
+                            and (full_start < item.start_line or full_end > item.end_line)
+                        ):
+                            range_desc = (
+                                f"retrieved chunk lines {item.start_line}-{item.end_line} "
+                                f"of full entity lines {full_start}-{full_end}"
+                            )
+                        else:
+                            range_desc = f"lines {item.start_line}-{item.end_line}"
+                        structure_lines.append(f"- `{eid}` ({range_desc}{owner})")
+                report_block = (
+                    "**STRUCTURE AND OWNERSHIP**\n"
+                    + "\n".join(structure_lines)
+                    + "\n\n"
+                    + execution_flow_report
+                    if structure_lines
+                    else execution_flow_report
+                )
                 answer = (
-                    f"{execution_flow_report}\n\n"
+                    f"{report_block}\n\n"
                     f"**EXECUTION FLOW EXPLANATION**\n{explanation}"
                     if explanation
-                    else execution_flow_report
+                    else report_block
                 )
         except OllamaModelUnavailable as exc:
             logger.warning(

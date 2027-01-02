@@ -51,6 +51,9 @@ class ContextItem(BaseModel):
     fusion_rank: int = Field(ge=1)
     graph_paths: list[RetrievalGraphPath] = Field(default_factory=list)
     content_truncated: bool = False
+    parent_function: str | None = None
+    entity_start_line: int | None = None
+    entity_end_line: int | None = None
 
 
 class HybridRetrievalResponse(BaseModel):
