@@ -159,6 +159,35 @@ def test_ollama_timeout():
         asyncio.run(provider.generate("system", "user"))
 
 
+def test_ollama_timeout_bounds_waiting_for_generation_slot():
+    provider = OllamaChatProvider(
+        base_url="http://ollama.test",
+        model="qwen3.5:4b",
+        timeout=0.05,
+        temperature=0.2,
+        num_ctx=4096,
+        num_predict=2048,
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(
+                200,
+                json={"message": {"content": "should not be called"}},
+            )
+        ),
+    )
+
+    async def _run():
+        await provider._semaphore.acquire()
+        try:
+            with pytest.raises(OllamaTimeout) as exc_info:
+                await provider.generate_result("system", "user")
+            assert exc_info.value.reason == "generation_deadline"
+        finally:
+            provider._semaphore.release()
+            await provider.aclose()
+
+    asyncio.run(_run())
+
+
 def test_ollama_connection_error():
     def handler(request):
         raise httpx.ConnectError("connection refused")

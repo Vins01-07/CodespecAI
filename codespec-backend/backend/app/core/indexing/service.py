@@ -12,7 +12,7 @@ from app.core.chunking.service import ChunkingError, CodeChunker
 from app.core.embeddings.service import TransientEmbeddingError
 from app.core.repository_identity import repository_id
 from app.core.vectors.indexer import SemanticIndexer
-from app.core.vectors.store import QdrantVectorStore
+from app.core.vectors.store import QdrantVectorStore, VectorStoreError
 from app.core.ingestion.filters import (
     STATIC_TEXT_EXTENSIONS,
     is_indexable_static_file,
@@ -133,6 +133,12 @@ class RepositoryIndexingService:
             except TransientEmbeddingError:
                 logger.warning(
                     "Transient embedding outage while indexing '%s'; aborting for task retry",
+                    relative_path,
+                )
+                raise
+            except VectorStoreError:
+                logger.exception(
+                    "Qdrant operation failed while indexing '%s'; aborting repository indexing",
                     relative_path,
                 )
                 raise

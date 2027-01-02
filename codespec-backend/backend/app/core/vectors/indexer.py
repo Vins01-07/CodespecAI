@@ -49,6 +49,14 @@ class SemanticIndexer:
             ):
                 raise ValueError("Chunks must match the repository, file, and revision")
 
+        if chunks and self.vector_store.has_file_revision_chunks(
+            repository_key, file_path, chunks
+        ):
+            self.vector_store.delete_stale_file_revision(
+                repository_key, file_path, file_revision
+            )
+            return len(chunks)
+
         vectors: list[list[float]] = []
         for batch_start in range(0, len(chunks), self.batch_size):
             batch = chunks[batch_start : batch_start + self.batch_size]

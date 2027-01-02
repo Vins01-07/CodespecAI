@@ -62,7 +62,7 @@ class Settings(BaseSettings):
     EMBEDDING_BATCH_SIZE: int = Field(default=8, ge=1, le=128)
     EMBEDDING_MAX_LENGTH: int = Field(default=1024, ge=16, le=8192)
     TEI_ENDPOINT: str | None = None
-    TEI_TIMEOUT_SECONDS: float = Field(default=60.0, gt=0)
+    TEI_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0)
     EMBEDDING_PROVIDER: str = "dual"  # "dual", "tei", "local"
 
     QDRANT_UPSERT_BATCH_SIZE: int = Field(default=64, ge=1, le=512)
@@ -71,7 +71,7 @@ class Settings(BaseSettings):
     INDEX_CHUNK_OVERLAP_LINES: int = Field(default=2, ge=0, le=100)
     INDEX_MIN_CHUNK_CHARS: int = Field(default=20, ge=0)
     INDEX_MAX_FILE_BYTES: int = Field(default=2_000_000, ge=1)
-    INDEX_BATCH_SIZE: int = Field(default=16, ge=1, le=256)
+    INDEX_BATCH_SIZE: int = Field(default=4, ge=1, le=256)
     INDEX_TOP_K: int = Field(default=8, ge=1, le=50)
     INDEX_SCORE_THRESHOLD: float = Field(default=0.0, ge=0, le=1)
     INDEX_MAX_CONTEXT_CHARS: int = Field(default=12000, ge=100, le=200000)

@@ -35,7 +35,34 @@ def test_graph_ingestion_enqueues_separate_index_task(monkeypatch, tmp_path: Pat
     result = tasks._run_pipeline(tmp_path, "repo-url", "repo-name")
 
     assert result["semantic_index_task_id"] == "index-id"
+    assert result["semantic_index_error"] is None
     assert enqueued == [(str(tmp_path), "repo-url")]
+
+
+def test_graph_ingestion_reports_semantic_index_dispatch_failure(monkeypatch, tmp_path: Path):
+    dummy_file = tmp_path / "app.py"
+    dummy_file.write_text("print('test')")
+    monkeypatch.setattr(tasks._scanner, "scan", lambda root: [dummy_file])
+    monkeypatch.setattr(
+        tasks._registry,
+        "parse_files",
+        lambda paths, base_dir: [SimpleNamespace(path="app.py", language="python", functions=[], classes=[], imports=[])],
+    )
+    monkeypatch.setattr(
+        tasks._builder,
+        "ingest_full_repo",
+        lambda *args: {"files": 1, "functions": 0, "classes": 0},
+    )
+
+    def fail_to_enqueue(*args):
+        raise ConnectionError("task queue unavailable")
+
+    monkeypatch.setattr(tasks.index_repository_task, "delay", fail_to_enqueue)
+
+    result = tasks._run_pipeline(tmp_path, "repo-url", "repo-name")
+
+    assert result["semantic_index_task_id"] is None
+    assert result["semantic_index_error"] == "task queue unavailable"
 
 
 def test_graph_ingestion_rejects_empty_repository(monkeypatch, tmp_path: Path):

@@ -91,6 +91,16 @@ def _task_error_message(exc: Exception) -> str:
     return str(exc) or type(exc).__name__
 
 
+class _PartialIndexingError(RuntimeError):
+    def __init__(self, result: dict):
+        self.result = result
+        failed_files = int(result.get("failed_files") or 0)
+        files_scanned = int(result.get("files_scanned") or 0)
+        super().__init__(
+            f"Semantic indexing incomplete: {failed_files} of {files_scanned} files failed"
+        )
+
+
 def _record_retry_or_failure(
     task,
     exc: Exception,
@@ -237,6 +247,7 @@ def _run_pipeline(
     logger.info("Graph build complete: %s", stats)
 
     semantic_index_task_id = None
+    semantic_index_error = None
 
     try:
         semantic_index_task_id = index_repository_task.delay(
@@ -257,10 +268,11 @@ def _run_pipeline(
 
     except Exception as exc:
         logger.warning(
-            "Could not enqueue semantic indexing (%s)",
-            type(exc).__name__,
+            "Could not enqueue semantic indexing: %s",
+            _task_error_message(exc),
             exc_info=True,
         )
+        semantic_index_error = _task_error_message(exc)
 
     return {
         "repo_url": repo_url,
@@ -269,6 +281,7 @@ def _run_pipeline(
         "files_scanned": len(file_paths),
         "files_parsed": len(summaries),
         "semantic_index_task_id": semantic_index_task_id,
+        "semantic_index_error": semantic_index_error,
         **stats,
     }
 
@@ -570,6 +583,8 @@ def index_repository_task(
             repo_url,
             progress_callback=_on_progress if task_id else None,
         )
+        if result.get("status") != "complete" or int(result.get("failed_files") or 0) > 0:
+            raise _PartialIndexingError(result)
 
         if task_id:
             _task_history.record_success(
@@ -586,6 +601,18 @@ def index_repository_task(
 
         return result
 
+    except _PartialIndexingError as exc:
+        logger.warning("%s for %s", exc, repo_url)
+        if task_id:
+            _task_history.record_failure(
+                task_id,
+                str(exc),
+                task_name=self.name,
+                repo_url=repo_url,
+                result=exc.result,
+                retry_count=retry_count,
+            )
+        raise
     except Exception as exc:
         logger.error(
             "Semantic indexing failed (%s): %s",

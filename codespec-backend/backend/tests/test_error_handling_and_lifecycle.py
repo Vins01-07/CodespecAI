@@ -12,6 +12,7 @@ from app.api.deps import (
     get_graph_builder,
     get_hybrid_retrieval_service,
     get_ollama_provider,
+    get_task_history_repository,
 )
 from app.core.llm.ollama import (
     OllamaModelUnavailable,
@@ -41,6 +42,30 @@ def test_repos_list_sanitizes_neo4j_exception():
 
     assert resp.status_code == 503
     assert resp.json()["detail"] == "Repository catalog is temporarily unavailable"
+    assert "sentinel_secret_value" not in resp.text
+    assert "internal-neo4j" not in resp.text
+
+
+def test_repos_list_sanitizes_task_history_exception():
+    class WorkingBuilder:
+        def list_repositories(self):
+            return []
+
+    class FailingHistory:
+        def list_repository_pipeline_tasks(self):
+            raise RuntimeError(f"Task history failed for {_SENTINEL}")
+
+    app.dependency_overrides[get_graph_builder] = lambda: WorkingBuilder()
+    app.dependency_overrides[get_task_history_repository] = lambda: FailingHistory()
+    client = TestClient(app)
+    try:
+        resp = client.get("/api/v1/repos/")
+    finally:
+        client.close()
+        app.dependency_overrides.clear()
+
+    assert resp.status_code == 503
+    assert resp.json()["detail"] == "Repository task status is temporarily unavailable"
     assert "sentinel_secret_value" not in resp.text
     assert "internal-neo4j" not in resp.text
 

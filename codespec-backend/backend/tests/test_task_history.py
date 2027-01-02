@@ -11,7 +11,7 @@ import pytest
 
 from app.api.deps import get_graph_builder, get_task_history_repository
 from app.api.routes import repos as repos_routes
-from app.core.task_history import TaskHistoryRepository, TaskStatusUnavailable
+from app.core.task_history import TaskHistoryRepository, TaskRunRecord, TaskStatusUnavailable
 from app.main import app
 from app.workers import tasks
 
@@ -233,6 +233,17 @@ class InMemoryNeo4jTaskStore:
                         row["task_name"] = params.get("task_name") or row["task_name"]
                         row["repo_url"] = params.get("repo_url") or row["repo_url"]
                         row["error"] = params["error"]
+                        row["result_json"] = (
+                            params.get("result_json") or row.get("result_json")
+                        )
+                        for field in (
+                            "files_scanned",
+                            "files_indexed",
+                            "chunks_indexed",
+                            "failed_files",
+                        ):
+                            if params.get(field) is not None:
+                                row[field] = params[field]
                         row["interrupted"] = bool(params.get("interrupted") or row["interrupted"])
                         if params.get("retry_count") is not None:
                             row["retry_count"] = params["retry_count"]
@@ -509,4 +520,79 @@ def test_task_history_persists_and_exposes_failed_file_details():
     )
     legacy = repo.resolve_status("legacy-task-1", lambda _tid: None)
     assert legacy.failed_file_details is None
+
+
+def test_task_history_exposes_partial_result_for_terminal_failure():
+    store = InMemoryNeo4jTaskStore()
+    repo = TaskHistoryRepository(session_factory=store.session_factory)
+    result = {
+        "status": "partial",
+        "files_scanned": 2,
+        "files_indexed": 1,
+        "chunks_indexed": 3,
+        "failed_files": 1,
+        "failed_file_details": [
+            {"file_path": "src/broken.py", "reason": "parse failed"}
+        ],
+    }
+    repo.record_submitted("partial-task", "codespec.index_repository")
+    repo.record_failure(
+        "partial-task",
+        "Semantic indexing incomplete: 1 of 2 files failed",
+        result=result,
+    )
+
+    response = repo.resolve_status("partial-task", lambda _task_id: None)
+
+    assert response.status == "FAILURE"
+    assert response.error == "Semantic indexing incomplete: 1 of 2 files failed"
+    assert response.result == result
+    assert response.failed_file_details == result["failed_file_details"]
+    assert response.files_scanned == 2
+    assert response.files_indexed == 1
+    assert response.chunks_indexed == 3
+    assert response.failed_files == 1
+
+
+def test_repository_pipeline_task_listing_returns_graph_and_semantic_history():
+    rows = [
+        {
+            "task_id": "graph-task",
+            "status": "SUCCESS",
+            "task_name": "codespec.ingest_git_repo",
+            "repo_url": "https://github.com/org/repo",
+            "result_json": '{"semantic_index_task_id":"semantic-task"}',
+            "created_at": "2027-01-01T10:00:00+00:00",
+        },
+        {
+            "task_id": "semantic-task",
+            "status": "RETRY",
+            "task_name": "codespec.index_repository",
+            "repo_url": "https://github.com/org/repo",
+            "retry_count": 2,
+            "error": "embedding service unavailable",
+            "created_at": "2027-01-01T10:00:01+00:00",
+        },
+    ]
+
+    class PipelineSession:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return False
+
+        def run(self, query):
+            assert "codespec.ingest_git_repo" in query
+            assert "codespec.index_repository" in query
+            return rows
+
+    tasks = TaskHistoryRepository(session_factory=PipelineSession).list_repository_pipeline_tasks()
+
+    assert [task.task_id for task in tasks] == ["graph-task", "semantic-task"]
+    assert isinstance(tasks[0], TaskRunRecord)
+    assert tasks[0].result == {"semantic_index_task_id": "semantic-task"}
+    assert tasks[1].status == "RETRY"
+    assert tasks[1].retry_count == 2
+    assert tasks[1].to_response().error == "embedding service unavailable"
 

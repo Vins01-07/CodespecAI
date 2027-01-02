@@ -1280,6 +1280,24 @@ _TEMPORAL_ORDER_CLAIM_RE = re.compile(
     r")\b",
     re.IGNORECASE,
 )
+_JSX_HANDLER_CLAIM_RE = re.compile(
+    r"\b(on[A-Z][A-Za-z0-9_]*)\b.{0,80}?"
+    r"\b(?:bound|binds|wired|assigned|invokes?|calls?|triggers?)\b"
+    r"(?:\s+to)?\s*.{0,80}?"
+    r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b",
+    re.IGNORECASE,
+)
+_JSX_REVERSE_HANDLER_CLAIM_RE = re.compile(
+    r"\b([A-Za-z_$][A-Za-z0-9_$]*)\b.{0,60}?"
+    r"\b(?:is|acts as|serves as|assigned as)\b.{0,60}?"
+    r"\b(on[A-Z][A-Za-z0-9_]*)\b",
+    re.IGNORECASE,
+)
+_JSX_EVENT_ATTRIBUTE_RE = re.compile(
+    r"\b(on[A-Z][A-Za-z0-9_]*)\s*=\s*\{([^{}]*)\}",
+    re.DOTALL,
+)
+_JSX_HANDLER_CALL_RE = re.compile(r"\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
 _QDRANT_OPS = frozenset(
     {
         "upsert",
@@ -1535,6 +1553,52 @@ def validate_execution_flow_explanation(
         return False, ["empty_explanation"]
 
     violations: list[str] = []
+    retrieved_jsx_bindings: set[tuple[str, str]] = set()
+
+    def add_jsx_bindings(text: str) -> None:
+        for event_name, expression in _JSX_EVENT_ATTRIBUTE_RE.findall(text):
+            normalized_event = event_name.casefold()
+            normalized_expression = expression.strip()
+            if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", normalized_expression):
+                retrieved_jsx_bindings.add(
+                    (normalized_event, normalized_expression.casefold())
+                )
+            for handler_name in _JSX_HANDLER_CALL_RE.findall(normalized_expression):
+                retrieved_jsx_bindings.add(
+                    (normalized_event, handler_name.casefold())
+                )
+
+    for item in source_items:
+        add_jsx_bindings(item.text or "")
+
+    for event_name, handler_name in _JSX_HANDLER_CLAIM_RE.findall(explanation):
+        if (event_name.casefold(), handler_name.casefold()) not in retrieved_jsx_bindings:
+            violations.append(
+                f"unsupported_jsx_handler_binding:{event_name}->{handler_name}"
+            )
+    for handler_name, event_name in _JSX_REVERSE_HANDLER_CLAIM_RE.findall(explanation):
+        if (event_name.casefold(), handler_name.casefold()) not in retrieved_jsx_bindings:
+            violations.append(
+                f"unsupported_jsx_handler_binding:{event_name}->{handler_name}"
+            )
+    for event_name, expression in _JSX_EVENT_ATTRIBUTE_RE.findall(explanation):
+        claimed_bindings: set[tuple[str, str]] = set()
+        normalized_event = event_name.casefold()
+        normalized_expression = expression.strip()
+        if re.fullmatch(r"[A-Za-z_$][A-Za-z0-9_$]*", normalized_expression):
+            claimed_bindings.add(
+                (normalized_event, normalized_expression.casefold())
+            )
+        claimed_bindings.update(
+            (normalized_event, handler_name.casefold())
+            for handler_name in _JSX_HANDLER_CALL_RE.findall(normalized_expression)
+        )
+        for claimed_event, handler_name in claimed_bindings:
+            if (claimed_event, handler_name) not in retrieved_jsx_bindings:
+                violations.append(
+                    f"unsupported_jsx_handler_binding:{event_name}->{handler_name}"
+                )
+
     matching_paths = _collect_matching_calls_paths(graph_evidence, "outgoing")
     verified_edges: set[tuple[str, str]] = set()
     verified_short_edges: set[tuple[str, str]] = set()

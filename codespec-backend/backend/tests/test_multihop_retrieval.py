@@ -283,6 +283,106 @@ def test_graph_retriever_emits_two_hop_bridge_path_between_two_seeds():
     assert expand_calls == [[start_id, target_id], [mid_id]]
 
 
+def test_graph_retriever_preserves_each_seed_path_to_a_shared_callee():
+    repo_url = "https://example.com/org/shared-callee.git"
+    seed_ids = [f"src/menu_{index}.jsx::onClick_{index}" for index in range(4)]
+    callee_id = "src/navigation.jsx::navigateTo"
+    edges = [_edge(seed_id, callee_id) for seed_id in seed_ids]
+    session = _FakeNeo4jSession({repo_url: [*seed_ids, callee_id]}, {repo_url: edges})
+    retriever = Neo4jGraphRetriever(lambda: session)
+
+    evidence = retriever.expand(repo_url, seed_ids, depth=1)
+
+    assert {tuple(ev.path.entity_ids) for ev in evidence} == {
+        (seed_id, callee_id) for seed_id in seed_ids
+    }
+    assert len(evidence) == 4
+    for seed_id in seed_ids:
+        individual = retriever.expand(repo_url, [seed_id], depth=1)
+        assert [ev.path.entity_ids for ev in individual] == [[seed_id, callee_id]]
+
+
+def test_graph_retriever_expands_shared_callee_once_at_deeper_levels():
+    repo_url = "https://example.com/org/shared-callee.git"
+    first_seed = "src/first.jsx::first"
+    second_seed = "src/second.jsx::second"
+    callee_id = "src/navigation.jsx::navigateTo"
+    leaf_id = "src/route.jsx::openRoute"
+    edges = [
+        _edge(first_seed, callee_id),
+        _edge(second_seed, callee_id),
+        _edge(callee_id, leaf_id),
+    ]
+    session = _FakeNeo4jSession(
+        {repo_url: [first_seed, second_seed, callee_id, leaf_id]},
+        {repo_url: edges},
+    )
+
+    evidence = Neo4jGraphRetriever(lambda: session).expand(
+        repo_url, [first_seed, second_seed], depth=3
+    )
+
+    assert [ev.path.entity_ids for ev in evidence] == [
+        [first_seed, callee_id],
+        [second_seed, callee_id],
+        [first_seed, callee_id, leaf_id],
+    ]
+    expand_calls = [kwargs["source_ids"] for _, kwargs in session.queries]
+    assert expand_calls == [[first_seed, second_seed], [callee_id], [leaf_id]]
+
+
+def test_graph_retriever_rejects_cycles_in_the_current_path():
+    repo_url = "https://example.com/org/cycle.git"
+    first_id = "src/first.py::first"
+    second_id = "src/second.py::second"
+    third_id = "src/third.py::third"
+    edges = [
+        _edge(first_id, second_id),
+        _edge(second_id, first_id),
+        _edge(second_id, third_id),
+        _edge(third_id, second_id),
+    ]
+    session = _FakeNeo4jSession(
+        {repo_url: [first_id, second_id, third_id]}, {repo_url: edges}
+    )
+
+    evidence = Neo4jGraphRetriever(lambda: session).expand(
+        repo_url, [first_id], depth=4
+    )
+
+    assert [ev.path.entity_ids for ev in evidence] == [
+        [first_id, second_id],
+        [first_id, second_id, third_id],
+    ]
+
+
+def test_graph_retriever_preserves_incoming_and_outgoing_direction_filters():
+    repo_url = "https://example.com/org/directions.git"
+    seed_id = "src/seed.py::seed"
+    outgoing_id = "src/callee.py::callee"
+    incoming_id = "src/caller.py::caller"
+    edges = [
+        _edge(seed_id, outgoing_id, direction="outgoing"),
+        _edge(seed_id, incoming_id, direction="incoming"),
+    ]
+    session = _FakeNeo4jSession(
+        {repo_url: [seed_id, outgoing_id, incoming_id]}, {repo_url: edges}
+    )
+    retriever = Neo4jGraphRetriever(lambda: session)
+
+    outgoing = retriever.expand(repo_url, [seed_id], direction="outgoing")
+    incoming = retriever.expand(repo_url, [seed_id], direction="incoming")
+    both = retriever.expand(repo_url, [seed_id])
+
+    assert [(ev.path.entity_ids[-1], ev.path.directions) for ev in outgoing] == [
+        (outgoing_id, ["outgoing"])
+    ]
+    assert [(ev.path.entity_ids[-1], ev.path.directions) for ev in incoming] == [
+        (incoming_id, ["incoming"])
+    ]
+    assert {ev.path.entity_ids[-1] for ev in both} == {outgoing_id, incoming_id}
+
+
 def test_truthlens_compare_two_articles_to_analyze_bias_end_to_end():
     repo_url = "https://github.com/RajDalvi08/Truthlens.git"
     repo_id = repository_id(repo_url)

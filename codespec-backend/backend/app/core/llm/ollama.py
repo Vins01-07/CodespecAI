@@ -19,7 +19,9 @@ class OllamaUnavailable(OllamaError):
 
 
 class OllamaTimeout(OllamaError):
-    pass
+    def __init__(self, message: str, reason: str | None = None) -> None:
+        self.reason = reason
+        super().__init__(message)
 
 
 class OllamaModelUnavailable(OllamaError):
@@ -116,6 +118,12 @@ class OllamaChatProvider:
             raise OllamaIncompleteGeneration(result)
         return result.answer
 
+    async def _post_generation(
+        self, url: str, payload: dict[str, Any]
+    ) -> httpx.Response:
+        async with self._semaphore:
+            return await self._client.post(url, json=payload)
+
     async def generate_result(
         self, system_prompt: str, user_prompt: str
     ) -> OllamaGenerationResult:
@@ -137,17 +145,25 @@ class OllamaChatProvider:
             payload["keep_alive"] = self.keep_alive
         url = f"{self.base_url}/api/chat"
 
-        async with self._semaphore:
-            try:
-                response = await self._client.post(url, json=payload)
-            except httpx.TimeoutException as exc:
-                raise OllamaTimeout(
-                    f"Ollama timed out after {self.timeout:g} seconds"
-                ) from exc
-            except httpx.RequestError as exc:
-                raise OllamaUnavailable(
-                    f"Ollama is unavailable at {self.base_url}"
-                ) from exc
+        try:
+            response = await asyncio.wait_for(
+                self._post_generation(url, payload),
+                timeout=self.timeout,
+            )
+        except asyncio.TimeoutError as exc:
+            raise OllamaTimeout(
+                f"Ollama generation exceeded {self.timeout:g} seconds",
+                reason="generation_deadline",
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise OllamaTimeout(
+                f"Ollama timed out after {self.timeout:g} seconds",
+                reason=type(exc).__name__,
+            ) from exc
+        except httpx.RequestError as exc:
+            raise OllamaUnavailable(
+                f"Ollama is unavailable at {self.base_url}"
+            ) from exc
 
         if response.status_code == 404:
             raise OllamaModelUnavailable(

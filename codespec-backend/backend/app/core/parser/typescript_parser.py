@@ -17,7 +17,15 @@ from app.models.parser_models import ClassDef, FunctionDef, ImportDef
 
 _FUNC_TYPES = {
     "function_declaration",
-    "function",          # anonymous functions
+    "function_expression",
+    "generator_function_declaration",
+    "generator_function",
+}
+
+_FUNCTION_NODE_TYPES = _FUNC_TYPES | {"arrow_function"}
+
+_FUNCTION_DECLARATION_TYPES = {
+    "function_declaration",
     "generator_function_declaration",
 }
 
@@ -31,6 +39,8 @@ _CLASS_TYPES = {
     "abstract_class_declaration",
     "class",
 }
+
+_FUNCTION_SCOPE_NODE_TYPES = frozenset(_FUNCTION_NODE_TYPES | _CLASS_TYPES)
 
 
 class TypeScriptParser(BaseParser):
@@ -62,44 +72,118 @@ class TypeScriptParser(BaseParser):
         results: list[FunctionDef],
     ) -> None:
         for child in node.children:
-            if child.type in _FUNC_TYPES:
-                results.append(self._parse_function(child, source, file_path))
-            elif child.type == "export_statement":
-                # export function foo() / export default function
-                for inner in child.children:
-                    if inner.type in _FUNC_TYPES:
-                        results.append(self._parse_function(inner, source, file_path))
-            elif child.type == "lexical_declaration":
-                # const foo = (args) => ...
-                for inner in child.children:
-                    if inner.type == "variable_declarator":
-                        val = inner.child_by_field_name("value")
-                        if val and val.type == "arrow_function":
-                            name_node = inner.child_by_field_name("name")
-                            name = (
-                                self._node_text(name_node, source)
-                                if name_node
-                                else "<arrow>"
-                            )
-                            results.append(
-                                self._parse_arrow(val, source, file_path, name)
-                            )
+            if child.type in _FUNCTION_NODE_TYPES:
+                parent = child.parent
+                is_variable_binding = (
+                    parent is not None and parent.type == "variable_declarator"
+                )
+                if (
+                    child.type in _FUNCTION_DECLARATION_TYPES
+                    or is_variable_binding
+                ):
+                    results.append(
+                        self._parse_function_node(child, source, file_path)
+                    )
             # Recurse — but not into class bodies (handled separately)
             elif child.type not in _CLASS_TYPES:
                 self._walk_for_functions(child, source, file_path, results)
 
-    def _parse_function(
-        self, node: Node, source: bytes, file_path: str
+    def _parse_function_node(
+        self,
+        node: Node,
+        source: bytes,
+        file_path: str,
+        parent_function: str | None = None,
+        class_name: str | None = None,
     ) -> FunctionDef:
+        name = self._function_name(node, source)
+        if node.type == "arrow_function":
+            return self._parse_arrow(
+                node, source, file_path, name, parent_function, class_name
+            )
+        return self._parse_function(
+            node, source, file_path, name, parent_function, class_name
+        )
+
+    def _function_name(self, node: Node, source: bytes) -> str:
+        parent = node.parent
+        if parent and parent.type == "variable_declarator":
+            binding = parent.child_by_field_name("name")
+            if binding:
+                return self._node_text(binding, source)
+
         name_node = node.child_by_field_name("name")
-        name = self._node_text(name_node, source) if name_node else "<anonymous>"
+        if name_node:
+            return self._node_text(name_node, source)
+
+        row, column = node.start_point
+        return f"<anonymous@{row + 1}:{column + 1}>"
+
+    def _extract_nested_functions(
+        self,
+        node: Node,
+        source: bytes,
+        file_path: str,
+        parent_function: str,
+        class_name: str | None,
+    ) -> list[FunctionDef]:
+        results: list[FunctionDef] = []
+        for child in node.children:
+            if child.type in _FUNCTION_NODE_TYPES:
+                results.append(
+                    self._parse_function_node(
+                        child,
+                        source,
+                        file_path,
+                        parent_function=parent_function,
+                        class_name=class_name,
+                    )
+                )
+            elif child.type not in _CLASS_TYPES:
+                results.extend(
+                    self._extract_nested_functions(
+                        child,
+                        source,
+                        file_path,
+                        parent_function,
+                        class_name,
+                    )
+                )
+        return results
+
+    def _parse_function(
+        self,
+        node: Node,
+        source: bytes,
+        file_path: str,
+        name: str,
+        parent_function: str | None = None,
+        class_name: str | None = None,
+    ) -> FunctionDef:
         params = self._parse_params(node, source)
         return_type = self._parse_return_type(node, source)
         body = node.child_by_field_name("body")
-        calls = self._walk_calls(body, source) if body else []
+        calls = (
+            self._walk_calls(
+                body, source, skip_node_types=_FUNCTION_SCOPE_NODE_TYPES
+            )
+            if body
+            else []
+        )
         instantiations = self._walk_instantiations(body, source) if body else []
         uses = self._extract_ts_uses(node, body, source, instantiations)
         docstring = self._extract_jsdoc(node, source)
+        nested_functions = (
+            self._extract_nested_functions(
+                body,
+                source,
+                file_path,
+                f"{parent_function}::{name}" if parent_function else name,
+                class_name,
+            )
+            if body
+            else []
+        )
         return FunctionDef(
             name=name,
             file_path=file_path,
@@ -111,17 +195,43 @@ class TypeScriptParser(BaseParser):
             docstring=docstring,
             instantiations=instantiations,
             uses=uses,
+            parent_function=parent_function,
+            class_name=class_name,
+            nested_functions=nested_functions,
         )
 
     def _parse_arrow(
-        self, node: Node, source: bytes, file_path: str, name: str
+        self,
+        node: Node,
+        source: bytes,
+        file_path: str,
+        name: str,
+        parent_function: str | None = None,
+        class_name: str | None = None,
     ) -> FunctionDef:
         params = self._parse_params(node, source)
         return_type = self._parse_return_type(node, source)
         body = node.child_by_field_name("body")
-        calls = self._walk_calls(body, source) if body else []
+        calls = (
+            self._walk_calls(
+                body, source, skip_node_types=_FUNCTION_SCOPE_NODE_TYPES
+            )
+            if body
+            else []
+        )
         instantiations = self._walk_instantiations(body, source) if body else []
         uses = self._extract_ts_uses(node, body, source, instantiations)
+        nested_functions = (
+            self._extract_nested_functions(
+                body,
+                source,
+                file_path,
+                f"{parent_function}::{name}" if parent_function else name,
+                class_name,
+            )
+            if body
+            else []
+        )
         return FunctionDef(
             name=name,
             file_path=file_path,
@@ -133,6 +243,9 @@ class TypeScriptParser(BaseParser):
             docstring=None,
             instantiations=instantiations,
             uses=uses,
+            parent_function=parent_function,
+            class_name=class_name,
+            nested_functions=nested_functions,
         )
 
     def _extract_ts_uses(
@@ -251,7 +364,15 @@ class TypeScriptParser(BaseParser):
                     fn_body = child.child_by_field_name("value") or child.child_by_field_name("body")
                     params = self._parse_params(child, source)
                     rt = self._parse_return_type(child, source)
-                    calls = self._walk_calls(fn_body, source) if fn_body else []
+                    calls = (
+                        self._walk_calls(
+                            fn_body,
+                            source,
+                            skip_node_types=_FUNCTION_SCOPE_NODE_TYPES,
+                        )
+                        if fn_body
+                        else []
+                    )
                     instantiations = self._walk_instantiations(fn_body, source) if fn_body else []
                     uses = self._extract_ts_uses(child, fn_body, source, instantiations)
                     methods.append(
@@ -267,6 +388,17 @@ class TypeScriptParser(BaseParser):
                             class_name=name,
                             instantiations=instantiations,
                             uses=uses,
+                            nested_functions=(
+                                self._extract_nested_functions(
+                                    fn_body,
+                                    source,
+                                    file_path,
+                                    fn_name,
+                                    name,
+                                )
+                                if fn_body
+                                else []
+                            ),
                         )
                     )
         return ClassDef(

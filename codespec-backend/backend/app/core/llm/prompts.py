@@ -68,6 +68,7 @@ Strict grounding rules:
 - Exclude test files, fixtures, examples, and documentation from production execution paths, and never infer function calls or architecture from README prose.
 - Keep vector storage (e.g., Qdrant) and graph storage (e.g., Neo4j) strictly separate — never describe Qdrant vector storage as Neo4j vector search, and name embedding providers or storage backends only when supported by production code in context.
 - Clearly distinguish execution-flow evidence (Neo4j CALLS relationships), implementation evidence (retrieved source snippets), and unavailable evidence.
+- Do not claim a JSX event handler is bound to or invokes a function unless a retrieved source snippet shows that specific event attribute and handler expression; a CALLS edge alone does not establish a JSX binding.
 - Distinguish nested functions from module-level functions and class methods. Use retrieved source snippets as the authority for line numbers. Do not present private internal reasoning."""
 
 SEMANTIC_INDEXING_SYSTEM_PROMPT = """You are a repository analysis assistant answering semantic-indexing execution-flow questions strictly from the supplied evidence.

@@ -129,6 +129,46 @@ def test_updates_and_deletes_are_scoped_to_repository_and_file():
     assert client.deletes[2]["points_selector"].filter.must_not[0].match.value == "revision-2"
 
 
+def test_file_revision_check_requires_every_matching_chunk_and_repository():
+    client = QdrantClient(":memory:")
+    store = QdrantVectorStore(client=client, collection_name="resume_test", vector_size=2)
+    try:
+        store.ensure_collection()
+        repo_a_chunks = [make_chunk(index=index, repository_key="repo-a") for index in range(2)]
+        repo_b_chunks = [make_chunk(index=index, repository_key="repo-b") for index in range(2)]
+        store.upsert(repo_a_chunks, [[1.0, 0.0]] * 2)
+        store.upsert(repo_b_chunks, [[1.0, 0.0]] * 2)
+
+        assert store.has_file_revision_chunks("repo-a", "src/main.py", repo_a_chunks)
+        assert store.has_file_revision_chunks("repo-b", "src/main.py", repo_b_chunks)
+
+        changed_revision = [
+            CodeChunk(
+                **{
+                    **chunk.__dict__,
+                    "file_revision": "revision-2",
+                    "content_hash": "changed-content",
+                }
+            )
+            for chunk in repo_a_chunks
+        ]
+        assert not store.has_file_revision_chunks(
+            "repo-a", "src/main.py", changed_revision
+        )
+
+        client.delete(
+            collection_name=store.collection_name,
+            points_selector=models.PointIdsList(points=[repo_a_chunks[1].chunk_id]),
+            wait=True,
+        )
+        assert not store.has_file_revision_chunks(
+            "repo-a", "src/main.py", repo_a_chunks
+        )
+        assert store.has_file_revision_chunks("repo-b", "src/main.py", repo_b_chunks)
+    finally:
+        client.close()
+
+
 def test_indexer_prunes_old_revision_only_after_successful_upsert():
     class Provider:
         def embed_texts(self, texts):
@@ -138,6 +178,10 @@ def test_indexer_prunes_old_revision_only_after_successful_upsert():
         def __init__(self, fail=False):
             self.fail = fail
             self.events = []
+
+        def has_file_revision_chunks(self, *args):
+            self.events.append("check")
+            return False
 
         def upsert(self, chunks, vectors):
             self.events.append("upsert")
@@ -155,14 +199,113 @@ def test_indexer_prunes_old_revision_only_after_successful_upsert():
     assert SemanticIndexer(Provider(), store, batch_size=1).index_file(
         "repo-hash", "src/main.py", "revision-1", [chunk]
     ) == 1
-    assert store.events == ["upsert", "prune"]
+    assert store.events == ["check", "upsert", "prune"]
 
     failing_store = Store(fail=True)
     with pytest.raises(VectorStoreError):
         SemanticIndexer(Provider(), failing_store).index_file(
             "repo-hash", "src/main.py", "revision-1", [chunk]
         )
-    assert failing_store.events == ["upsert"]
+    assert failing_store.events == ["check", "upsert"]
+
+
+def test_indexer_skips_complete_file_revision_and_prunes_stale_revision():
+    class Provider:
+        def __init__(self):
+            self.calls = 0
+
+        def embed_texts(self, texts):
+            self.calls += 1
+            return [[1.0, 0.0] for _ in texts]
+
+    client = QdrantClient(":memory:")
+    store = QdrantVectorStore(client=client, collection_name="resume_skip_test", vector_size=2)
+    try:
+        store.ensure_collection()
+        current = make_chunk(index=0, file_revision="revision-2")
+        stale = make_chunk(index=1, file_revision="revision-1")
+        store.upsert([current, stale], [[1.0, 0.0], [1.0, 0.0]])
+        provider = Provider()
+
+        indexed = SemanticIndexer(provider, store).index_file(
+            "repo-hash", "src/main.py", "revision-2", [current]
+        )
+
+        assert indexed == 1
+        assert provider.calls == 0
+        assert [
+            hit.point_id
+            for hit in store.get_chunks_for_entity_names("repo-hash", ["run"])
+        ] == [current.chunk_id]
+    finally:
+        client.close()
+
+
+def test_partial_qdrant_upsert_is_retried_without_leaving_stale_points():
+    class Provider:
+        def __init__(self):
+            self.embedded = 0
+
+        def embed_texts(self, texts):
+            self.embedded += len(texts)
+            return [[1.0, 0.0] for _ in texts]
+
+    client = QdrantClient(":memory:")
+    store = QdrantVectorStore(client=client, collection_name="partial_upsert_test", vector_size=2)
+    try:
+        store.ensure_collection()
+        chunks = [make_chunk(index=index, file_revision="revision-2") for index in range(3)]
+        stale = make_chunk(index=99, file_revision="revision-1")
+        store.upsert([stale], [[1.0, 0.0]])
+
+        class PartialFirstWrite:
+            def __init__(self):
+                self.failed = False
+
+            def has_file_revision_chunks(self, *args):
+                return store.has_file_revision_chunks(*args)
+
+            def upsert(self, file_chunks, vectors):
+                if not self.failed:
+                    self.failed = True
+                    store.upsert(file_chunks[:1], vectors[:1])
+                    raise VectorStoreError("simulated partial Qdrant write")
+                store.upsert(file_chunks, vectors)
+
+            def delete_stale_file_revision(self, *args):
+                store.delete_stale_file_revision(*args)
+
+            def delete_file(self, *args):
+                store.delete_file(*args)
+
+        provider = Provider()
+        indexer = SemanticIndexer(provider, PartialFirstWrite())
+
+        with pytest.raises(VectorStoreError, match="partial Qdrant write"):
+            indexer.index_file(
+                "repo-hash", "src/main.py", "revision-2", chunks
+            )
+        assert not store.has_file_revision_chunks("repo-hash", "src/main.py", chunks)
+        assert client.retrieve(
+            collection_name=store.collection_name,
+            ids=[stale.chunk_id],
+            with_payload=False,
+            with_vectors=False,
+        )
+
+        assert indexer.index_file(
+            "repo-hash", "src/main.py", "revision-2", chunks
+        ) == len(chunks)
+        assert provider.embedded == 2 * len(chunks)
+        assert store.has_file_revision_chunks("repo-hash", "src/main.py", chunks)
+        assert not client.retrieve(
+            collection_name=store.collection_name,
+            ids=[stale.chunk_id],
+            with_payload=False,
+            with_vectors=False,
+        )
+    finally:
+        client.close()
 
 
 def test_embedding_failure_in_later_batch_does_not_upsert_partial_file():
@@ -183,6 +326,9 @@ def test_embedding_failure_in_later_batch_does_not_upsert_partial_file():
 
         def upsert(self, chunks, vectors):
             self.upserts += 1
+
+        def has_file_revision_chunks(self, *args):
+            return False
 
         def delete_stale_file_revision(self, *args):
             self.prunes += 1

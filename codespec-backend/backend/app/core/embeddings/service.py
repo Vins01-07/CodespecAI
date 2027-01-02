@@ -130,7 +130,10 @@ class TEIEmbeddingProvider:
         """Check if TEI service is healthy and responsive."""
         try:
             client = self._get_client()
-            res = client.get(f"{self.endpoint}/health", timeout=min(2.0, self.timeout_seconds))
+            res = client.get(
+                f"{self.endpoint}/health",
+                timeout=settings.HEALTH_CHECK_TIMEOUT_SECONDS,
+            )
             return res.status_code == 200
         except Exception:
             return False

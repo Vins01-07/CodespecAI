@@ -447,6 +447,129 @@ def test_validate_execution_flow_supports_source_grounded_tei_and_qdrant_details
     assert any("unverified_edge" in v or "unverified_qdrant_caller" in v for v in v_bad)
 
 
+def test_validate_execution_flow_requires_retrieved_jsx_handler_binding():
+    from app.core.retrieval.context import validate_execution_flow_explanation
+
+    entry = "src/Menu.jsx::Menu"
+    update = "src/Menu.jsx::updateClock"
+    evidence = [_calls_ev([entry, update], direction="outgoing")]
+    source = _item(
+        "src/Menu.jsx",
+        "Menu",
+        "function Menu() { return <button onClick={() => updateClock()} />; }",
+    )
+
+    supported = "- The onClick handler is bound to updateClock."
+    valid, violations = validate_execution_flow_explanation(
+        supported, evidence, [source]
+    )
+    assert valid, violations
+
+    unsupported = "- The onClick handler is bound to navigateTo."
+    valid, violations = validate_execution_flow_explanation(
+        unsupported, evidence, [source]
+    )
+    assert not valid
+    assert "unsupported_jsx_handler_binding:onClick->navigateTo" in violations
+
+    for unsupported in (
+        "- `navigateTo` is the `onClick` handler.",
+        "- The JSX uses `onClick={navigateTo}`.",
+    ):
+        valid, violations = validate_execution_flow_explanation(
+            unsupported, evidence, [source]
+        )
+        assert not valid
+        assert any(
+            violation.startswith("unsupported_jsx_handler_binding:onClick->")
+            for violation in violations
+        )
+
+
+def test_chat_timeout_logs_prompt_sizes_duration_and_retry_reason(caplog):
+    import httpx
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from app.api.deps import get_hybrid_retrieval_service, get_ollama_provider
+    from app.core.llm.ollama import OllamaTimeout
+
+    entry = "app/Menu.jsx::Menu"
+    target = "app/Menu.jsx::updateClock"
+    retrieval = HybridRetrievalResponse(
+        repository_id=repository_id(REPO_URL),
+        query_id="q-timeout",
+        items=[_item("app/Menu.jsx", "Menu", "function Menu() { return null; }")],
+        graph_evidence=[_calls_ev([entry, target], direction="outgoing")],
+        truncated=False,
+    )
+
+    class _FakeRetrieval:
+        def search(self, *args, **kwargs):
+            return retrieval
+
+    class _TimedOutOllama:
+        async def generate_result(self, system_prompt, user_prompt):
+            raise OllamaTimeout("request timed out") from httpx.ReadTimeout("read timeout")
+
+    test_app = FastAPI()
+    test_app.include_router(chat_router, prefix="/api/v1")
+    test_app.dependency_overrides[get_hybrid_retrieval_service] = lambda: _FakeRetrieval()
+    test_app.dependency_overrides[get_ollama_provider] = lambda: _TimedOutOllama()
+    try:
+        with TestClient(test_app) as client:
+            response = client.post(
+                "/api/v1/chat/ask",
+                json={
+                    "repository_url": REPO_URL,
+                    "question": "Trace the execution flow of Menu",
+                },
+            )
+    finally:
+        test_app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["complete"] is False
+    assert body["completion_reason"] == "timeout"
+    assert "**EXACT PATH COUNTS**" in body["answer"]
+    assert "LLM explanation unavailable because generation timed out" in body["answer"]
+    assert "system_chars=" in caplog.text
+    assert "context_chars=" in caplog.text
+    assert "prompt_chars=" in caplog.text
+    assert "duration_ms=" in caplog.text
+    assert "timeout_reason=ReadTimeout" in caplog.text
+    assert "retry_reason=not_configured" in caplog.text
+    assert "eval_count=unavailable" in caplog.text
+
+
+def test_chat_success_logs_generation_metrics_without_prompt_contents(caplog):
+    caplog.set_level("INFO")
+    api = "app/api/routes/Menu.jsx::Menu"
+    handler = "app/api/routes/Menu.jsx::updateClock"
+    retrieval = HybridRetrievalResponse(
+        repository_id=repository_id(REPO_URL),
+        query_id="q-metrics",
+        items=[_item("app/api/routes/Menu.jsx", "Menu")],
+        graph_evidence=[_calls_ev([api, handler], direction="outgoing")],
+        truncated=False,
+    )
+
+    body, _ = _post_chat(retrieval, "Trace the execution flow of Menu")
+
+    assert body["complete"] is True
+    assert "Ollama generation completed" in caplog.text
+    assert "system_chars=" in caplog.text
+    assert "context_chars=" in caplog.text
+    assert "prompt_chars=" in caplog.text
+    assert "eval_count=20" in caplog.text
+    assert "duration_ms=" in caplog.text
+    assert "timeout_reason=none" in caplog.text
+    assert "retry_reason=not_applicable" in caplog.text
+    assert "Grounded narrative explanation." not in caplog.text
+
+
 def test_hyphenated_execution_flow_queries_activate_call_chain_and_filtering():
     from app.core.retrieval.filtering import (
         is_call_chain_query,

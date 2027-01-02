@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import httpx
 import pytest
 
+from app.core.embeddings import service as embeddings_service
 from app.core.embeddings.loader import (
     ModelWeightError,
     resolve_offline_model_directory,
@@ -25,6 +30,25 @@ class MockLocalProvider:
     def embed_texts(self, texts):
         self.call_count += 1
         return [[1.0] + [0.0] * (self.vector_size - 1) for _ in texts]
+
+
+def _start_delayed_health_server(response_delay: float):
+    class SlowHealthHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(response_delay)
+            try:
+                self.send_response(200)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def log_message(self, _format, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHealthHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+    return server, server_thread
 
 
 def test_offline_weight_verification_success(tmp_path):
@@ -79,6 +103,44 @@ def test_tei_client_handles_http_error(monkeypatch):
 
     with pytest.raises(EmbeddingError, match="HTTP 500"):
         tei.embed_texts(["hello"])
+
+
+def test_tei_health_accepts_response_taking_longer_than_two_seconds(monkeypatch):
+    monkeypatch.setattr(embeddings_service.settings, "HEALTH_CHECK_TIMEOUT_SECONDS", 5.0)
+    server, server_thread = _start_delayed_health_server(2.1)
+    try:
+        tei = TEIEmbeddingProvider(
+            endpoint=f"http://127.0.0.1:{server.server_port}",
+            vector_size=4,
+            timeout_seconds=60.0,
+        )
+
+        started_at = time.perf_counter()
+        assert tei.health() is True
+        assert time.perf_counter() - started_at > 2.0
+        assert tei.timeout_seconds == 60.0
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=1)
+
+
+def test_tei_health_returns_false_when_health_probe_times_out(monkeypatch):
+    monkeypatch.setattr(embeddings_service.settings, "HEALTH_CHECK_TIMEOUT_SECONDS", 0.01)
+
+    server, server_thread = _start_delayed_health_server(0.2)
+    try:
+        tei = TEIEmbeddingProvider(
+            endpoint=f"http://127.0.0.1:{server.server_port}",
+            vector_size=4,
+            timeout_seconds=60.0,
+        )
+
+        assert tei.health() is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        server_thread.join(timeout=1)
 
 
 def test_dual_mode_prefers_tei_when_available():

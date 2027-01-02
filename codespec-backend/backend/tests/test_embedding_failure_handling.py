@@ -18,6 +18,7 @@ from app.core.embeddings.service import (
     TransientEmbeddingError,
 )
 from app.core.indexing.service import RepositoryIndexingService
+from app.core.vectors.store import VectorStoreError
 from app.workers.tasks import _is_retryable_index_error, index_repository_task
 
 
@@ -211,6 +212,40 @@ def test_indexing_service_propagates_transient_embedding_error_without_pruning(
     cache_invalidator.assert_not_called()
 
 
+def test_indexing_service_propagates_transient_qdrant_error_for_task_retry(
+    tmp_path: Path,
+):
+    source = tmp_path / "a.py"
+    source.write_text("def a(): pass\n", encoding="utf-8")
+    scanner = SimpleNamespace(scan=lambda root: [source])
+    parser = SimpleNamespace(parse_file=lambda path, base_dir=None: {"file": path.name})
+    chunker = SimpleNamespace(
+        chunk_source_file=lambda repo_url, root, summary: [
+            _sample_chunk("repo-1", summary["file"])
+        ]
+    )
+    qdrant_error = VectorStoreError("Qdrant upsert failed")
+    qdrant_error.__cause__ = httpx.ConnectError("connection refused")
+    indexer = MagicMock()
+    indexer.index_file.side_effect = qdrant_error
+    vector_store = MagicMock()
+
+    service = RepositoryIndexingService(
+        scanner=scanner,
+        parser_registry=parser,
+        chunker=chunker,
+        indexer=indexer,
+        vector_store=vector_store,
+        max_file_bytes=100_000,
+    )
+
+    with pytest.raises(VectorStoreError) as exc_info:
+        service.index_repository(tmp_path, "https://example.com/repo.git")
+
+    assert _is_retryable_index_error(exc_info.value)
+    vector_store.delete_missing_files.assert_not_called()
+
+
 def test_indexing_service_keeps_partial_status_for_permanent_embedding_error(
     tmp_path: Path,
 ):
@@ -285,3 +320,48 @@ def test_index_repository_task_retries_transient_embedding_error(
     index_repository_task.run(str(tmp_path), "https://example.com/repo.git")
     assert recorded["retryable"] is True
     assert isinstance(recorded["exc"], TransientEmbeddingError)
+
+
+def test_index_repository_task_records_partial_indexing_as_failure(
+    monkeypatch, tmp_path: Path
+):
+    import app.workers.tasks as tasks_mod
+
+    monkeypatch.setattr(tasks_mod, "QdrantVectorStore", lambda: MagicMock())
+    monkeypatch.setattr(tasks_mod, "_build_embedding_provider", lambda: MagicMock())
+    monkeypatch.setattr(tasks_mod.Redis, "from_url", lambda url: MagicMock())
+    partial_result = {
+        "status": "partial",
+        "files_scanned": 2,
+        "files_indexed": 1,
+        "chunks_indexed": 3,
+        "failed_files": 1,
+        "failed_file_details": [
+            {"file_path": "src/broken.py", "reason": "parse failed"}
+        ],
+    }
+    service = MagicMock()
+    service.index_repository.return_value = partial_result
+    monkeypatch.setattr(
+        tasks_mod, "RepositoryIndexingService", lambda **kwargs: service
+    )
+    task_history = MagicMock()
+    monkeypatch.setattr(tasks_mod, "_task_history", task_history)
+
+    task = index_repository_task
+    task.push_request(id="partial-task", retries=0)
+    try:
+        with pytest.raises(RuntimeError, match="Semantic indexing incomplete"):
+            task.run(str(tmp_path), "https://example.com/repo.git")
+    finally:
+        task.pop_request()
+
+    task_history.record_success.assert_not_called()
+    task_history.record_failure.assert_called_once_with(
+        "partial-task",
+        "Semantic indexing incomplete: 1 of 2 files failed",
+        task_name=task.name,
+        repo_url="https://example.com/repo.git",
+        result=partial_result,
+        retry_count=0,
+    )

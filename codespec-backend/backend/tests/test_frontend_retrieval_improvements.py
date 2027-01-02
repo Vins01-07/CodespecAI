@@ -65,6 +65,9 @@ def test_semantic_indexer_embeds_context_and_stores_original_text():
         def upsert(self, chunks: list[CodeChunk], vectors: list[list[float]]) -> None:
             stored_chunks.extend(chunks)
 
+        def has_file_revision_chunks(self, *args) -> bool:
+            return False
+
         def delete_stale_file_revision(self, repo_key: str, file_path: str, file_revision: str) -> None:
             return None
 

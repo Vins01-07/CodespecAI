@@ -24,7 +24,11 @@ from app.core.graph.builder import GraphBuilder
 from app.core.indexing.workspace import resolve_repository_workspace
 from app.core.ingestion.security import sanitize_repo_name, validate_git_url
 from app.core.ingestion.zip_handler import canonical_zip_repo_url
-from app.core.task_history import TaskHistoryRepository, TaskStatusUnavailable
+from app.core.task_history import (
+    TaskHistoryRepository,
+    TaskStatusUnavailable,
+    TaskRunRecord,
+)
 from app.models.repository import (
     IngestTaskResponse,
     RepoIndexRequest,
@@ -248,13 +252,141 @@ async def get_task_status(
 )
 async def list_repos(
     builder: GraphBuilder = Depends(get_graph_builder),
+    history_repo: TaskHistoryRepository = Depends(get_task_history_repository),
 ) -> list[dict]:
-    """Return all repositories that have been successfully ingested into Neo4j."""
+    """Return repository metadata and durable graph/index task status."""
     try:
-        return builder.list_repositories()
+        repositories = builder.list_repositories()
     except Exception as exc:
         logger.exception("Failed to list repositories from Neo4j")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Repository catalog is temporarily unavailable",
         ) from exc
+
+    try:
+        task_records = history_repo.list_repository_pipeline_tasks()
+    except Exception as exc:
+        logger.exception("Failed to list repository pipeline task status")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Repository task status is temporarily unavailable",
+        ) from exc
+
+    tasks_by_repo: dict[str, list[TaskRunRecord]] = {}
+    for task_record in task_records:
+        if task_record.repo_url:
+            tasks_by_repo.setdefault(task_record.repo_url, []).append(task_record)
+
+    repositories_by_url = {
+        repository["url"]: repository
+        for repository in repositories
+        if repository.get("url")
+    }
+    for repo_url, repo_tasks in tasks_by_repo.items():
+        repository = repositories_by_url.get(repo_url)
+        repository_was_registered = repository is not None
+        if repository is None:
+            repository_name = repo_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+            repository = {
+                "url": repo_url,
+                "name": repository_name or repo_url,
+                "branch": "main",
+                "file_count": 0,
+            }
+            repositories.append(repository)
+            repositories_by_url[repo_url] = repository
+
+        graph_task = next(
+            (
+                task
+                for task in repo_tasks
+                if task.task_name in {"codespec.ingest_git_repo", "codespec.ingest_zip_repo"}
+            ),
+            None,
+        )
+        semantic_task_id = (
+            graph_task.result.get("semantic_index_task_id")
+            if graph_task and isinstance(graph_task.result, dict)
+            else None
+        )
+        semantic_enqueue_error = (
+            graph_task.result.get("semantic_index_error")
+            if graph_task and isinstance(graph_task.result, dict)
+            else None
+        )
+        semantic_tasks = [
+            task
+            for task in repo_tasks
+            if task.task_name == "codespec.index_repository"
+        ]
+        semantic_task = next(
+            (task for task in semantic_tasks if task.task_id == semantic_task_id),
+            None,
+        )
+        if semantic_task and semantic_tasks:
+            latest_semantic_task = semantic_tasks[0]
+            if repo_tasks.index(latest_semantic_task) < repo_tasks.index(semantic_task):
+                semantic_task = latest_semantic_task
+                semantic_task_id = latest_semantic_task.task_id
+        elif semantic_task_id is None:
+            semantic_task = next(
+                (
+                    task
+                    for task in semantic_tasks
+                    if task.created_at
+                    and (
+                        graph_task is None
+                        or not graph_task.created_at
+                        or task.created_at >= graph_task.created_at
+                    )
+                ),
+                None,
+            )
+
+        def resolve_task_status(task_id: str) -> TaskStatusResponse:
+            try:
+                return history_repo.resolve_status(task_id, _read_redis_task_state)
+            except TaskStatusUnavailable as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Repository task status is temporarily unavailable",
+                ) from exc
+
+        graph_status = resolve_task_status(graph_task.task_id) if graph_task else None
+        if semantic_task_id:
+            semantic_status = resolve_task_status(str(semantic_task_id))
+        elif semantic_task:
+            semantic_task_id = semantic_task.task_id
+            semantic_status = resolve_task_status(semantic_task.task_id)
+        else:
+            semantic_status = None
+
+        def task_summary(task_status: TaskStatusResponse | None) -> dict | None:
+            if task_status is None:
+                return None
+            return {
+                "task_id": task_status.task_id,
+                "task_name": task_status.task_name,
+                "status": task_status.status,
+                "error": task_status.error,
+                "retry_count": task_status.retry_count,
+                "files_scanned": task_status.files_scanned,
+                "files_indexed": task_status.files_indexed,
+                "chunks_indexed": task_status.chunks_indexed,
+                "failed_files": task_status.failed_files,
+                "result_status": (
+                    task_status.result.get("status")
+                    if isinstance(task_status.result, dict)
+                    else None
+                ),
+            }
+
+        repository["pipeline"] = {
+            "graph": task_summary(graph_status)
+            or ({"status": "SUCCESS"} if repository_was_registered else None),
+            "semantic": task_summary(semantic_status),
+            "semantic_task_id": semantic_task_id,
+            "semantic_error": semantic_enqueue_error,
+        }
+    return repositories

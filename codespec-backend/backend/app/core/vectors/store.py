@@ -179,6 +179,61 @@ class QdrantVectorStore:
         )
         self._delete(selector)
 
+    def has_file_revision_chunks(
+        self, repository_key: str, file_path: str, chunks: list[CodeChunk]
+    ) -> bool:
+        """Return whether every expected chunk is present for this exact file revision."""
+        if not repository_key or not str(repository_key).strip():
+            raise ValueError("Repository filter is required for vector lookup")
+        if not chunks:
+            return False
+
+        revision = chunks[0].file_revision
+        expected: dict[str, str] = {}
+        for chunk in chunks:
+            if (
+                chunk.repository_id != repository_key
+                or chunk.file_path != file_path
+                or chunk.file_revision != revision
+            ):
+                raise ValueError("Chunks must match the repository, file, and revision")
+            if chunk.chunk_id in expected:
+                raise ValueError("Expected file chunks must have unique IDs")
+            expected[chunk.chunk_id] = chunk.content_hash
+
+        verified: set[str] = set()
+        chunk_ids = list(expected)
+        try:
+            for start in range(0, len(chunk_ids), 256):
+                batch_ids = chunk_ids[start : start + 256]
+                points = self.client.retrieve(
+                    collection_name=self.collection_name,
+                    ids=batch_ids,
+                    with_payload=[
+                        "repository_id",
+                        "file_path",
+                        "file_revision",
+                        "content_hash",
+                    ],
+                    with_vectors=False,
+                )
+                for point in points:
+                    point_id = str(point.id)
+                    payload = point.payload or {}
+                    if (
+                        point_id in expected
+                        and payload.get("repository_id") == repository_key
+                        and payload.get("file_path") == file_path
+                        and payload.get("file_revision") == revision
+                        and payload.get("content_hash") == expected[point_id]
+                    ):
+                        verified.add(point_id)
+                if not all(chunk_id in verified for chunk_id in batch_ids):
+                    return False
+        except Exception as exc:
+            raise VectorStoreError("Qdrant file revision lookup failed") from exc
+        return True
+
     def delete_file(self, repository_key: str, file_path: str) -> None:
         if not repository_key or not str(repository_key).strip():
             raise ValueError("Repository filter is required for vector delete")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import JSONResponse
@@ -12,6 +13,7 @@ from app.api.deps import get_hybrid_retrieval_service, get_ollama_provider
 from app.config import settings
 from app.core.llm.ollama import (
     OllamaChatProvider,
+    OllamaGenerationResult,
     OllamaModelUnavailable,
     OllamaResponseError,
     OllamaTimeout,
@@ -380,13 +382,34 @@ async def ask(
                     "(never use placeholders like 'unretrieved deeper logic').\n"
                     "Never reverse caller/callee direction, never infer sequential execution order "
                     "from unordered paths, preserve exact file paths and function names, do not invent "
-                    "missing stages or unretrieved function calls, and avoid unsupported descriptions "
+                    "missing stages or unretrieved function calls. Do not claim that a JSX event handler "
+                    "is bound to or invokes a function unless the retrieved source snippet shows that "
+                    "specific event attribute and handler expression. A CALLS edge alone does not "
+                    "establish a JSX binding. Avoid unsupported descriptions "
                     f"of internal function behavior.{truncation_note}"
                 )
+        generation_started = time.perf_counter()
         try:
             generation = await ollama.generate_result(
                 llm_system_prompt,
                 llm_prompt,
+            )
+            generation_duration_ms = round(
+                (time.perf_counter() - generation_started) * 1000
+            )
+            logger.info(
+                "Ollama generation completed system_chars=%d context_chars=%d "
+                "prompt_chars=%d source_items=%d graph_evidence=%d eval_count=%s "
+                "prompt_eval_count=%s duration_ms=%d timeout_reason=none "
+                "retry_reason=not_applicable",
+                len(llm_system_prompt),
+                len(built_context.text),
+                len(llm_prompt),
+                len(built_context.items),
+                len(built_context.graph_evidence),
+                generation.eval_count,
+                generation.prompt_eval_count,
+                generation_duration_ms,
             )
             if execution_flow_report:
                 explanation = _strip_duplicate_execution_flow_sections(generation.answer)
@@ -441,18 +464,63 @@ async def ask(
                     else execution_flow_report
                 )
         except OllamaModelUnavailable as exc:
+            logger.warning(
+                "Ollama generation failed system_chars=%d context_chars=%d "
+                "prompt_chars=%d duration_ms=%d timeout_reason=none "
+                "retry_reason=not_configured failure_reason=model_unavailable",
+                len(llm_system_prompt),
+                len(built_context.text),
+                len(llm_prompt),
+                round((time.perf_counter() - generation_started) * 1000),
+            )
             logger.exception("Configured Ollama model is unavailable")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Configured LLM model is unavailable",
             ) from exc
         except OllamaTimeout as exc:
+            timeout_reason = exc.reason or type(exc.__cause__ or exc).__name__
+            logger.warning(
+                "Ollama generation timed out system_chars=%d context_chars=%d "
+                "prompt_chars=%d source_items=%d graph_evidence=%d eval_count=unavailable "
+                "duration_ms=%d timeout_reason=%s retry_reason=not_configured",
+                len(llm_system_prompt),
+                len(built_context.text),
+                len(llm_prompt),
+                len(built_context.items),
+                len(built_context.graph_evidence),
+                round((time.perf_counter() - generation_started) * 1000),
+                timeout_reason,
+            )
             logger.exception("Ollama generation timed out")
-            raise HTTPException(
-                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                detail="LLM generation timed out",
-            ) from exc
+            if execution_flow_report:
+                generation = OllamaGenerationResult(
+                    answer="",
+                    complete=False,
+                    completion_reason="timeout",
+                )
+                answer = (
+                    f"{execution_flow_report}\n\n"
+                    "**EXECUTION FLOW EXPLANATION**\n"
+                    "LLM explanation unavailable because generation timed out; "
+                    "the deterministic CALLS report is provided."
+                )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                    detail="LLM generation timed out",
+                ) from exc
         except (OllamaUnavailable, OllamaResponseError) as exc:
+            logger.warning(
+                "Ollama generation failed system_chars=%d context_chars=%d "
+                "prompt_chars=%d duration_ms=%d timeout_reason=none "
+                "retry_reason=not_configured failure_reason=%s",
+                len(llm_system_prompt),
+                len(built_context.text),
+                len(llm_prompt),
+                round((time.perf_counter() - generation_started) * 1000),
+                type(exc).__name__,
+            )
             logger.exception("Ollama service error")
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,

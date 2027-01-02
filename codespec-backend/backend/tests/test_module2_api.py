@@ -8,13 +8,14 @@ from app.api.deps import (
 )
 from app.api.routes import repos as repos_routes
 from app.core.impact.service import EntityNotFoundError
-from app.core.task_history import TaskHistoryRepository
+from app.core.task_history import TaskHistoryRepository, TaskRunRecord
 from app.main import app
 from app.models.impact import (
     ImpactAnalysisResponse,
     ImpactEntity,
 )
 from app.models.retrieval import HybridRetrievalResponse
+from app.models.repository import TaskStatusResponse
 
 
 class FakeImpactService:
@@ -185,3 +186,94 @@ def test_task_status_endpoint_returns_pending_started_success_and_failure(monkey
     assert failure.json()["status"] == "FAILURE"
     assert failure.json()["result"] is None
     assert failure.json()["error"] == "Repository workspace was not found"
+
+
+def test_repository_catalog_exposes_durable_graph_and_semantic_task_status():
+    graph_url = "https://github.com/org/ready-repo.git"
+    pending_url = "https://github.com/org/pending-repo.git"
+
+    class PipelineBuilder:
+        def list_repositories(self):
+            return [{"url": graph_url, "name": "ready-repo", "branch": "main", "file_count": 4}]
+
+    records = [
+        TaskRunRecord(
+            task_id="manual-semantic-task",
+            task_name="codespec.index_repository",
+            repo_url=graph_url,
+            status="STARTED",
+            created_at="2027-01-01T10:00:02+00:00",
+        ),
+        TaskRunRecord(
+            task_id="semantic-task",
+            task_name="codespec.index_repository",
+            repo_url=graph_url,
+            status="RETRY",
+            retry_count=2,
+            created_at="2027-01-01T10:00:01+00:00",
+        ),
+        TaskRunRecord(
+            task_id="graph-task",
+            task_name="codespec.ingest_git_repo",
+            repo_url=graph_url,
+            status="SUCCESS",
+            result={"semantic_index_task_id": "semantic-task"},
+        ),
+        TaskRunRecord(
+            task_id="pending-graph-task",
+            task_name="codespec.ingest_git_repo",
+            repo_url=pending_url,
+            status="PENDING",
+        ),
+    ]
+
+    class PipelineHistory:
+        def list_repository_pipeline_tasks(self):
+            return records
+
+        def resolve_status(self, task_id, _redis_lookup):
+            return {
+                "graph-task": TaskStatusResponse(
+                    task_id=task_id,
+                    task_name="codespec.ingest_git_repo",
+                    status="SUCCESS",
+                    result={"semantic_index_task_id": "semantic-task"},
+                ),
+                "semantic-task": TaskStatusResponse(
+                    task_id=task_id,
+                    task_name="codespec.index_repository",
+                    status="RETRY",
+                    retry_count=2,
+                ),
+                "manual-semantic-task": TaskStatusResponse(
+                    task_id=task_id,
+                    task_name="codespec.index_repository",
+                    status="STARTED",
+                ),
+                "pending-graph-task": TaskStatusResponse(
+                    task_id=task_id,
+                    task_name="codespec.ingest_git_repo",
+                    status="PENDING",
+                ),
+            }[task_id]
+
+    app.dependency_overrides[get_graph_builder] = lambda: PipelineBuilder()
+    app.dependency_overrides[get_task_history_repository] = lambda: PipelineHistory()
+    client = TestClient(app)
+    try:
+        response = client.get("/api/v1/repos/")
+    finally:
+        client.close()
+        app.dependency_overrides.clear()
+
+    assert response.status_code == 200
+    repositories = {repository["url"]: repository for repository in response.json()}
+    ready_pipeline = repositories[graph_url]["pipeline"]
+    assert ready_pipeline["graph"]["status"] == "SUCCESS"
+    assert ready_pipeline["graph"]["task_name"] == "codespec.ingest_git_repo"
+    assert ready_pipeline["semantic_task_id"] == "manual-semantic-task"
+    assert ready_pipeline["semantic"]["status"] == "STARTED"
+
+    pending_repository = repositories[pending_url]
+    assert pending_repository["file_count"] == 0
+    assert pending_repository["pipeline"]["graph"]["status"] == "PENDING"

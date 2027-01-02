@@ -50,14 +50,18 @@ class TaskRunRecord:
     def to_response(self) -> TaskStatusResponse:
         failed_file_details = (
             self.result.get("failed_file_details")
-            if self.status == "SUCCESS" and isinstance(self.result, dict)
+            if self.status in {"SUCCESS", "FAILURE"} and isinstance(self.result, dict)
             else None
         )
         return TaskStatusResponse(
             task_id=self.task_id,
             status=self.status,
-            result=self.result if self.status == "SUCCESS" else None,
-            error=self.error if self.status == "FAILURE" else None,
+            result=(
+                self.result
+                if self.status in {"SUCCESS", "FAILURE"} and self.result is not None
+                else None
+            ),
+            error=self.error if self.status in {"FAILURE", "RETRY"} else None,
             task_name=self.task_name,
             repo_url=self.repo_url,
             files_scanned=self.files_scanned,
@@ -405,11 +409,16 @@ class TaskHistoryRepository:
         *,
         task_name: str | None = None,
         repo_url: str | None = None,
+        result: dict[str, Any] | None = None,
         retry_count: int | None = None,
         interrupted: bool = False,
         raise_on_error: bool = False,
     ) -> None:
         now = _format_ts(self._clock())
+        result_json = json.dumps(result, default=str) if result is not None else None
+        files_scanned, files_indexed, chunks_indexed, failed_files = _extract_metrics(
+            result
+        )
         query = """
             MERGE (t:TaskRun {task_id: $task_id})
             ON CREATE SET
@@ -432,6 +441,11 @@ class TaskHistoryRepository:
                     t.task_name = coalesce($task_name, t.task_name),
                     t.repository_url = coalesce($repo_url, t.repository_url),
                     t.error = $error,
+                    t.result_json = coalesce($result_json, t.result_json),
+                    t.files_scanned = coalesce($files_scanned, t.files_scanned, 0),
+                    t.files_indexed = coalesce($files_indexed, t.files_indexed, 0),
+                    t.chunks_indexed = coalesce($chunks_indexed, t.chunks_indexed, 0),
+                    t.failed_files = coalesce($failed_files, t.failed_files, 0),
                     t.interrupted = CASE WHEN $interrupted THEN true ELSE coalesce(t.interrupted, false) END,
                     t.retry_count = CASE
                         WHEN $retry_count IS NOT NULL THEN $retry_count
@@ -448,6 +462,11 @@ class TaskHistoryRepository:
                 "task_name": task_name,
                 "repo_url": repo_url,
                 "error": error,
+                "result_json": result_json,
+                "files_scanned": files_scanned,
+                "files_indexed": files_indexed,
+                "chunks_indexed": chunks_indexed,
+                "failed_files": failed_files,
                 "retry_count": retry_count,
                 "interrupted": interrupted,
                 "now": now,
@@ -487,6 +506,45 @@ class TaskHistoryRepository:
         if record is None:
             return None
         return self._record_from_row(dict(record))
+
+    def list_repository_pipeline_tasks(self) -> list[TaskRunRecord]:
+        """Return durable ingestion and semantic-index task records, newest first."""
+        query = """
+            MATCH (t:TaskRun)
+            WHERE t.repository_url IS NOT NULL
+              AND t.task_name IN [
+                  'codespec.ingest_git_repo',
+                  'codespec.ingest_zip_repo',
+                  'codespec.index_repository'
+              ]
+            RETURN t.task_id AS task_id,
+                   t.status AS status,
+                   t.task_name AS task_name,
+                   t.repository_url AS repo_url,
+                   t.files_scanned AS files_scanned,
+                   t.files_indexed AS files_indexed,
+                   t.chunks_indexed AS chunks_indexed,
+                   t.failed_files AS failed_files,
+                   t.retry_count AS retry_count,
+                   t.result_json AS result_json,
+                   t.error AS error,
+                   coalesce(t.interrupted, false) AS interrupted,
+                   t.created_at AS created_at,
+                   t.started_at AS started_at,
+                   t.updated_at AS updated_at,
+                   t.completed_at AS completed_at,
+                   t.last_heartbeat_at AS last_heartbeat_at
+            ORDER BY t.repository_url, t.created_at DESC
+        """
+        try:
+            with self._session_factory() as session:
+                rows = session.run(query)
+                return [self._record_from_row(dict(row)) for row in rows]
+        except Exception as exc:
+            logger.warning(
+                "TaskHistory pipeline task listing failed (%s)", type(exc).__name__
+            )
+            raise TaskHistoryStorageError("Task history storage unavailable") from exc
 
     def mark_stale_if_expired(self, record: TaskRunRecord) -> TaskRunRecord:
         """Detect stalled active tasks and atomically transition them to FAILURE."""
