@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import repositoryApi, { normalizeRepository } from "../services/repositoryApi";
 import { getApiErrorMessage } from "../services/api";
+import { normalizePipelineTask, resolveRepositoryPipeline } from "./repositoryPipeline";
 
 const TERMINAL_STATUSES = new Set(["SUCCESS", "FAILURE", "REVOKED"]);
 const POLL_INTERVAL_MS = 2000;
@@ -19,24 +20,37 @@ function clearTimer(timerMap, key) {
 
 function mapTaskSnapshot(data, fallbackTaskId, fallbackRepoUrl) {
     return {
+        ...normalizePipelineTask(data),
         taskId: data?.task_id || fallbackTaskId,
-        status: (data?.status || "PENDING").toUpperCase(),
-        result: data?.result ?? null,
-        error: data?.error ?? null,
-        taskName: data?.task_name ?? null,
         repoUrl: data?.repo_url || fallbackRepoUrl || null,
-        filesScanned: data?.files_scanned ?? null,
-        filesIndexed: data?.files_indexed ?? null,
-        chunksIndexed: data?.chunks_indexed ?? null,
-        failedFiles: data?.failed_files ?? null,
+        taskName: data?.task_name ?? null,
         failedFileDetails: Array.isArray(data?.failed_file_details)
             ? data.failed_file_details
             : null,
-        retryCount: data?.retry_count ?? null,
         createdAt: data?.created_at ?? null,
         startedAt: data?.started_at ?? null,
-        updatedAt: data?.updated_at ?? null,
-        completedAt: data?.completed_at ?? null,
+    };
+}
+
+function withPipelineTask(repository, stage, task) {
+    const pipeline = {
+        ...(repository.pipeline || {}),
+        [stage]: task,
+    };
+    const resolved = resolveRepositoryPipeline(pipeline);
+    const status =
+        resolved.key === "fully_ready"
+            ? "Ready"
+            : ["cloning", "graph_ingestion", "semantic_indexing"].includes(resolved.key)
+            ? "Processing"
+            : resolved.label;
+    return {
+        ...repository,
+        pipeline,
+        pipelineStatus: resolved.key,
+        pipelineLabel: resolved.label,
+        status,
+        lastIndexed: resolved.label,
     };
 }
 
@@ -89,6 +103,20 @@ export const useRepositoryStore = create((set, get) => ({
                     hasLoaded: true,
                     error: null,
                 };
+            });
+
+            normalized.forEach((repository) => {
+                const graphTask = repository.pipeline?.graph;
+                const semanticTask = repository.pipeline?.semantic;
+                if (graphTask?.taskId && !TERMINAL_STATUSES.has(graphTask.status)) {
+                    get().startIngestionPolling(graphTask.taskId, repository.url);
+                }
+                if (
+                    semanticTask?.taskId &&
+                    !TERMINAL_STATUSES.has(semanticTask.status)
+                ) {
+                    get().startIndexingPolling(semanticTask.taskId, repository.url);
+                }
             });
             return normalized;
         } catch (err) {
@@ -147,39 +175,49 @@ export const useRepositoryStore = create((set, get) => ({
                         [repoKey]: snapshot,
                     };
 
-                    let nextStatus = "Processing";
                     let nextActivity = `Ingestion task ${snapshot.status}`;
-                    if (snapshot.status === "SUCCESS") {
-                        nextStatus = "Ready";
-                        nextActivity = "Ingestion completed";
-                    } else if (snapshot.status === "FAILURE" || snapshot.status === "REVOKED") {
-                        nextStatus = "Failed";
-                        nextActivity = snapshot.error || "Ingestion failed";
-                    } else if (snapshot.status === "PENDING") {
-                        nextStatus = "Pending";
-                        nextActivity = "Queued for graph ingestion";
-                    }
+                    const nextRepos = state.repositories.map((repository) => {
+                        if (repository.id !== repoKey && repository.url !== repoKey) {
+                            return repository;
+                        }
+                        const pipeline = {
+                            ...(repository.pipeline || {}),
+                            graph: snapshot,
+                        };
+                        const childTaskId = snapshot.result?.semantic_index_task_id;
+                        if (childTaskId) {
+                            pipeline.semantic = normalizePipelineTask({
+                                task_id: childTaskId,
+                                status: "PENDING",
+                            });
+                        } else if (snapshot.result?.semantic_index_error) {
+                            pipeline.semanticError = snapshot.result.semantic_index_error;
+                        }
+                        const resolved = resolveRepositoryPipeline(pipeline);
+                        nextActivity = resolved.label;
+                        const repositoryStatus =
+                            resolved.key === "fully_ready"
+                                ? "Ready"
+                                : ["cloning", "graph_ingestion", "semantic_indexing"].includes(
+                                      resolved.key
+                                  )
+                                ? "Processing"
+                                : resolved.label;
+                        return {
+                            ...repository,
+                            pipeline,
+                            pipelineStatus: resolved.key,
+                            pipelineLabel: resolved.label,
+                            status: repositoryStatus,
+                            lastIndexed: nextActivity,
+                        };
+                    });
 
-                    const nextRepos = state.repositories.map((r) =>
-                        r.id === repoKey || r.url === repoKey
-                            ? {
-                                  ...r,
-                                  status: nextStatus,
-                                  lastIndexed: nextActivity,
-                              }
-                            : r
-                    );
-
-                    const nextActive =
-                        state.activeRepository &&
-                        (state.activeRepository.id === repoKey ||
-                            state.activeRepository.url === repoKey)
-                            ? {
-                                  ...state.activeRepository,
-                                  status: nextStatus,
-                                  lastIndexed: nextActivity,
-                              }
-                            : state.activeRepository;
+                    const nextActive = nextRepos.find(
+                        (repository) =>
+                            repository.id === state.activeRepository?.id ||
+                            repository.url === state.activeRepository?.url
+                    ) || state.activeRepository;
 
                     return {
                         ingestionTasks: nextTasks,
@@ -191,6 +229,10 @@ export const useRepositoryStore = create((set, get) => ({
                 if (TERMINAL_STATUSES.has(snapshot.status)) {
                     clearTimer(ingestionTimers, repoKey);
                     if (snapshot.status === "SUCCESS") {
+                        const semanticTaskId = snapshot.result?.semantic_index_task_id;
+                        if (semanticTaskId) {
+                            get().startIndexingPolling(semanticTaskId, repoKey);
+                        }
                         get().fetchRepositories();
                     }
                     return;
@@ -220,28 +262,59 @@ export const useRepositoryStore = create((set, get) => ({
         if (!taskId || !repoKey) return;
         clearTimer(indexingTimers, repoKey);
 
-        set((state) => ({
-            indexingTasks: {
-                ...state.indexingTasks,
-                [repoKey]: mapTaskSnapshot(
-                    { task_id: taskId, status: "PENDING", repo_url: repoKey },
-                    taskId,
-                    repoKey
-                ),
-            },
-        }));
+        const initialSnapshot = mapTaskSnapshot(
+            { task_id: taskId, status: "PENDING", repo_url: repoKey },
+            taskId,
+            repoKey
+        );
+        set((state) => {
+            const repositories = state.repositories.map((repository) =>
+                repository.id === repoKey || repository.url === repoKey
+                    ? withPipelineTask(repository, "semantic", initialSnapshot)
+                    : repository
+            );
+            const activeRepository =
+                repositories.find(
+                    (repository) =>
+                        repository.id === state.activeRepository?.id ||
+                        repository.url === state.activeRepository?.url
+                ) || state.activeRepository;
+            return {
+                indexingTasks: {
+                    ...state.indexingTasks,
+                    [repoKey]: initialSnapshot,
+                },
+                repositories,
+                activeRepository,
+            };
+        });
 
         const poll = async () => {
             try {
                 const data = await repositoryApi.getTaskStatus(taskId);
                 const snapshot = mapTaskSnapshot(data, taskId, repoKey);
 
-                set((state) => ({
-                    indexingTasks: {
-                        ...state.indexingTasks,
-                        [repoKey]: snapshot,
-                    },
-                }));
+                set((state) => {
+                    const repositories = state.repositories.map((repository) =>
+                        repository.id === repoKey || repository.url === repoKey
+                            ? withPipelineTask(repository, "semantic", snapshot)
+                            : repository
+                    );
+                    const activeRepository =
+                        repositories.find(
+                            (repository) =>
+                                repository.id === state.activeRepository?.id ||
+                                repository.url === state.activeRepository?.url
+                        ) || state.activeRepository;
+                    return {
+                        indexingTasks: {
+                            ...state.indexingTasks,
+                            [repoKey]: snapshot,
+                        },
+                        repositories,
+                        activeRepository,
+                    };
+                });
 
                 if (TERMINAL_STATUSES.has(snapshot.status)) {
                     clearTimer(indexingTimers, repoKey);

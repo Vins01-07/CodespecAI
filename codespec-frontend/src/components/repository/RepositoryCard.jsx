@@ -20,29 +20,37 @@ function RepositoryCard({
 
     const getStatusConfig = (status) => {
         const normalized = (status || "").toLowerCase();
-        if (normalized === "ready" || normalized === "analyzed") {
+        if (normalized === "fully ready") {
             return {
                 variant: "success",
                 icon: CheckCircle2,
-                label: "Healthy",
+                label: "Fully ready",
                 color: "#10B981",
             };
         }
-        if (normalized === "processing" || normalized === "indexing") {
+        if (["cloning", "graph ingestion", "semantic indexing"].includes(normalized)) {
             return {
                 variant: "warning",
                 icon: Loader2,
-                label: "Indexing",
+                label: status,
                 color: "#F59E0B",
                 isSpinning: true,
             };
         }
-        if (normalized === "failed" || normalized === "error") {
+        if (normalized === "failed") {
             return {
                 variant: "danger",
                 icon: AlertTriangle,
                 label: "Failed",
                 color: "#FF3548",
+            };
+        }
+        if (normalized === "graph ready") {
+            return {
+                variant: "default",
+                icon: CheckCircle2,
+                label: "Graph ready",
+                color: "#A1A1AC",
             };
         }
         return {
@@ -53,7 +61,7 @@ function RepositoryCard({
         };
     };
 
-    const statusConfig = getStatusConfig(repository.status);
+    const statusConfig = getStatusConfig(repository.pipelineLabel || repository.status);
     const StatusIcon = statusConfig.icon;
     const isZip = repository.provider === "zip" || repository.name?.endsWith(".zip");
 

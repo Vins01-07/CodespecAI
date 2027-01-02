@@ -1,9 +1,25 @@
 import api, { encodePathSegment } from "./api";
+import { normalizePipelineTask, resolveRepositoryPipeline } from "../store/repositoryPipeline";
 
 export function normalizeRepository(raw) {
     if (!raw || !raw.url) return null;
     const isZip = raw.url.startsWith("zip://") || raw.url.startsWith("local://");
     const fileCount = typeof raw.file_count === "number" ? raw.file_count : 0;
+    const pipeline = raw.pipeline
+        ? {
+              graph: normalizePipelineTask(raw.pipeline.graph),
+              semantic: normalizePipelineTask(raw.pipeline.semantic),
+              semanticTaskId: raw.pipeline.semantic_task_id || null,
+              semanticError: raw.pipeline.semantic_error || null,
+          }
+        : null;
+    const pipelineStatus = resolveRepositoryPipeline(pipeline);
+    const status =
+        pipelineStatus.key === "fully_ready"
+            ? "Ready"
+            : ["cloning", "graph_ingestion", "semantic_indexing"].includes(pipelineStatus.key)
+            ? "Processing"
+            : pipelineStatus.label;
 
     return {
         id: raw.url,
@@ -12,8 +28,11 @@ export function normalizeRepository(raw) {
         branch: raw.branch || "main",
         file_count: fileCount,
         provider: isZip ? "zip" : "github",
-        status: raw.status || "Ready",
-        lastIndexed: raw.lastIndexed || "Ingested in Neo4j",
+        pipeline,
+        pipelineStatus: pipelineStatus.key,
+        pipelineLabel: pipelineStatus.label,
+        status,
+        lastIndexed: raw.lastIndexed || pipelineStatus.label,
         metrics: {
             files: fileCount,
             services: null,

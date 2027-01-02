@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import {
     Upload,
@@ -12,8 +12,6 @@ import {
     Code2,
     Network,
     Database,
-    PackageCheck,
-    ArrowRight,
     RefreshCw,
     XCircle,
     Files,
@@ -26,43 +24,38 @@ import Button from "../components/common/Button";
 import Loading from "../components/common/Loading";
 import EmptyState from "../components/common/EmptyState";
 import useRepositoryStore from "../store/repositoryStore";
+import { resolveRepositoryPipeline } from "../store/repositoryPipeline";
 
 // â”€â”€â”€ Pipeline stage definitions â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 const PIPELINE_STAGES = [
     {
-        id: "ingestion",
-        label: "Repository Ingestion",
-        description: "Cloning repository and preparing workspace",
+        id: "cloning",
+        label: "Cloning",
+        description: "Fetching the selected Git branch into the repository workspace",
         icon: Upload,
     },
     {
-        id: "scanning",
-        label: "File Scanning",
-        description: "Discovering source files and project structure",
+        id: "graph_ingestion",
+        label: "Graph ingestion",
+        description: "Scanning, parsing, and persisting source symbols to Neo4j",
         icon: FileSearch,
     },
     {
-        id: "parsing",
-        label: "Code Parsing",
-        description: "Tree-sitter AST analysis across all source files",
+        id: "graph_ready",
+        label: "Graph ready",
+        description: "Neo4j graph ingestion completed",
         icon: Code2,
     },
     {
-        id: "extraction",
-        label: "Symbol & Dependency Extraction",
-        description: "Extracting functions, classes, imports, and call graphs",
-        icon: PackageCheck,
+        id: "semantic_indexing",
+        label: "Semantic indexing",
+        description: "Generating embeddings and storing source chunks in Qdrant",
+        icon: Database,
     },
     {
-        id: "graph",
-        label: "Graph Construction",
-        description: "Building Neo4j knowledge graph from parsed symbols",
-        icon: Network,
-    },
-    {
-        id: "completed",
-        label: "Completed",
-        description: "Repository analysis ready for exploration",
+        id: "fully_ready",
+        label: "Fully ready",
+        description: "Graph ingestion and semantic indexing both completed",
         icon: CheckCircle2,
     },
 ];
@@ -70,39 +63,18 @@ const PIPELINE_STAGES = [
 // â”€â”€â”€ Map repository status to a pipeline stage index â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 function resolveStageIndex(repo) {
     if (!repo) return -1;
-    const status = (repo.status || "").toLowerCase();
-
-    if (status === "ready" || status === "analyzed" || status === "completed") return 5; // completed
-    if (status === "failed" || status === "error") {
-        // Try to figure out which stage failed from lastIndexed text
-        const hint = (repo.lastIndexed || "").toLowerCase();
-        if (hint.includes("graph") || hint.includes("neo4j")) return 4;
-        if (hint.includes("extract") || hint.includes("symbol") || hint.includes("depend")) return 3;
-        if (hint.includes("pars") || hint.includes("ast") || hint.includes("tree-sitter")) return 2;
-        if (hint.includes("scan") || hint.includes("discover")) return 1;
-        return 2; // default to parsing stage for failures
+    const resolved = resolveRepositoryPipeline(repo.pipeline);
+    if (resolved.key === "failed") {
+        return resolved.graph?.status === "FAILURE"
+            ? resolved.graph.filesScanned > 0 ? 1 : 0
+            : 3;
     }
-    if (status === "processing" || status === "indexing") {
-        const hint = (repo.lastIndexed || "").toLowerCase();
-        if (hint.includes("graph") || hint.includes("neo4j")) return 4;
-        if (hint.includes("extract") || hint.includes("symbol")) return 3;
-        if (hint.includes("pars") || hint.includes("ast")) return 2;
-        if (hint.includes("scan") || hint.includes("discover")) return 1;
-        return 2; // default active stage
-    }
-    if (status === "pending") return 0;
-
-    return -1;
+    return PIPELINE_STAGES.findIndex((stage) => stage.id === resolved.key);
 }
 
 function getOverallStatus(repo) {
     if (!repo) return "none";
-    const s = (repo.status || "").toLowerCase();
-    if (s === "ready" || s === "analyzed" || s === "completed") return "completed";
-    if (s === "failed" || s === "error") return "failed";
-    if (s === "processing" || s === "indexing") return "processing";
-    if (s === "pending") return "pending";
-    return "none";
+    return resolveRepositoryPipeline(repo.pipeline).key;
 }
 
 // â”€â”€â”€ Page Component â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -142,9 +114,12 @@ function Ingestion() {
         };
     }, [stopIngestionPolling, stopIndexingPolling]);
 
-    // Derive the repo to display: first pick selected, then any processing, then active
+    // Prefer active work, then an incomplete repository, then the active selection.
     const processingRepos = repositories.filter(
-        (r) => ["processing", "indexing", "pending"].includes((r.status || "").toLowerCase())
+        (r) =>
+            !["fully_ready", "failed"].includes(
+                resolveRepositoryPipeline(r.pipeline).key
+            )
     );
 
     const displayRepo = (() => {
@@ -156,8 +131,12 @@ function Ingestion() {
         return activeRepository;
     })();
 
-    const activeIngestionTask = displayRepo ? ingestionTasks[displayRepo.url] || null : null;
-    const activeIndexingTask = displayRepo ? indexingTasks[displayRepo.url] || null : null;
+    const activeIngestionTask = displayRepo
+        ? ingestionTasks[displayRepo.url] || displayRepo.pipeline?.graph || null
+        : null;
+    const activeIndexingTask = displayRepo
+        ? indexingTasks[displayRepo.url] || displayRepo.pipeline?.semantic || null
+        : null;
 
     const handleStartSemanticIndexing = async () => {
         if (!displayRepo?.url) return;
@@ -176,22 +155,33 @@ function Ingestion() {
 
     const overallStatus = getOverallStatus(displayRepo);
     const activeStageIndex = resolveStageIndex(displayRepo);
+    const canStartSemanticIndexing =
+        Boolean(displayRepo) &&
+        (!displayRepo.pipeline?.graph || displayRepo.pipeline.graph.status === "SUCCESS") &&
+        !["PENDING", "STARTED", "RETRY"].includes(
+            displayRepo.pipeline?.semantic?.status
+        ) &&
+        overallStatus !== "semantic_indexing" &&
+        overallStatus !== "cloning" &&
+        overallStatus !== "graph_ingestion";
 
-    // ─── Status badge helper ───────────────────────────────────────────────
     const getStatusBadge = (status) => {
-        const s = (status || "").toLowerCase();
-        if (s === "ready" || s === "analyzed" || s === "completed" || s === "success")
-            return { variant: "success", label: "Completed", icon: CheckCircle2 };
-        if (s === "processing" || s === "indexing" || s === "started" || s === "progress" || s === "retry")
-            return { variant: "warning", label: status || "Processing", icon: Loader2, spin: true };
-        if (s === "failed" || s === "error" || s === "failure" || s === "revoked")
-            return { variant: "danger", label: "Failed", icon: AlertTriangle };
-        if (s === "pending")
-            return { variant: "default", label: "Pending", icon: Clock };
+        if (overallStatus === "fully_ready") {
+            return { variant: "success", label: status, icon: CheckCircle2 };
+        }
+        if (overallStatus === "failed") {
+            return { variant: "danger", label: status, icon: AlertTriangle };
+        }
+        if (["cloning", "graph_ingestion", "semantic_indexing"].includes(overallStatus)) {
+            return { variant: "warning", label: status, icon: Loader2, spin: true };
+        }
+        if (overallStatus === "graph_ready") {
+            return { variant: "default", label: status, icon: Clock };
+        }
         return { variant: "default", label: "Idle", icon: Clock };
     };
 
-    const statusBadge = getStatusBadge(displayRepo?.status);
+    const statusBadge = getStatusBadge(displayRepo?.pipelineLabel || displayRepo?.status);
     const StatusBadgeIcon = statusBadge.icon;
 
     if (isLoading && !hasLoaded) {
@@ -341,9 +331,9 @@ function Ingestion() {
                 <div className="ing-pipeline-header">
                     <h2 className="ing-pipeline-title">Processing Pipeline</h2>
                     <span className="ing-pipeline-sub">
-                        {overallStatus === "completed" && "All stages completed successfully"}
-                        {overallStatus === "processing" && "Analysis in progress..."}
-                        {overallStatus === "pending" && "Queued â€” waiting to begin"}
+                        {overallStatus === "fully_ready" && "Graph and semantic indexing completed"}
+                        {["cloning", "graph_ingestion", "semantic_indexing"].includes(overallStatus) && "Analysis in progress..."}
+                        {overallStatus === "graph_ready" && "Graph ready; semantic indexing is not complete"}
                         {overallStatus === "failed" && "Pipeline encountered an error"}
                     </span>
                 </div>
@@ -353,19 +343,18 @@ function Ingestion() {
                         const StageIcon = stage.icon;
 
                         let stageState = "pending"; // pending | active | completed | failed
-                        if (overallStatus === "completed") {
+                        if (overallStatus === "fully_ready") {
                             stageState = "completed";
                         } else if (overallStatus === "failed") {
                             if (idx < activeStageIndex) stageState = "completed";
                             else if (idx === activeStageIndex) stageState = "failed";
                             else stageState = "pending";
-                        } else if (overallStatus === "processing") {
+                        } else if (["cloning", "graph_ingestion", "semantic_indexing"].includes(overallStatus)) {
                             if (idx < activeStageIndex) stageState = "completed";
                             else if (idx === activeStageIndex) stageState = "active";
                             else stageState = "pending";
-                        } else if (overallStatus === "pending") {
-                            if (idx === 0) stageState = "active";
-                            else stageState = "pending";
+                        } else if (overallStatus === "graph_ready" && idx <= 2) {
+                            stageState = "completed";
                         }
 
                         return (
@@ -421,7 +410,9 @@ function Ingestion() {
                     <div className="ing-detail-item">
                         <span className="ing-detail-label">Current Stage</span>
                         <span className="ing-detail-value">
-                            {activeStageIndex >= 0 && activeStageIndex < PIPELINE_STAGES.length
+                            {overallStatus === "failed"
+                                ? "Failed"
+                                : activeStageIndex >= 0 && activeStageIndex < PIPELINE_STAGES.length
                                 ? PIPELINE_STAGES[activeStageIndex].label
                                 : "â€”"}
                         </span>
@@ -459,7 +450,14 @@ function Ingestion() {
                         <div className="ing-error-text">
                             <span className="ing-error-title">Processing Failed</span>
                             <span className="ing-error-msg">
-                                {activeIngestionTask?.error || displayRepo.lastIndexed || "An error occurred during repository analysis. Check the repository configuration and try again."}
+                                {activeIndexingTask?.error ||
+                                    (activeIndexingTask?.failedFiles > 0
+                                        ? `${activeIndexingTask.failedFiles} files failed semantic indexing.`
+                                        : null) ||
+                                    activeIngestionTask?.error ||
+                                    displayRepo.pipeline?.semanticError ||
+                                    displayRepo.lastIndexed ||
+                                    "An error occurred during repository analysis. Check the repository configuration and try again."}
                             </span>
                         </div>
                     </div>
@@ -473,7 +471,7 @@ function Ingestion() {
                                 Graph Ingestion Task
                             </span>
                             <span className="font-mono" style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-                                {activeIngestionTask.taskId}
+                                {activeIngestionTask.taskId || "Task status restored from repository history"}
                             </span>
                         </div>
                         <div className="ing-detail-grid">
@@ -511,7 +509,7 @@ function Ingestion() {
                         variant="primary"
                         size="sm"
                         icon={isStartingIndex ? Loader2 : RefreshCw}
-                        disabled={isStartingIndex || overallStatus !== "completed"}
+                        disabled={isStartingIndex || !canStartSemanticIndexing}
                         onClick={handleStartSemanticIndexing}
                     >
                         {isStartingIndex ? "Scheduling..." : "Start Semantic Indexing"}
@@ -533,7 +531,7 @@ function Ingestion() {
                         <div className="ing-detail-item">
                             <span className="ing-detail-label">Task ID</span>
                             <span className="ing-detail-value font-mono" style={{ fontSize: "11.5px", wordBreak: "break-all" }}>
-                                {activeIndexingTask.taskId}
+                                {activeIndexingTask.taskId || displayRepo.pipeline?.semanticTaskId || "No semantic task was queued"}
                             </span>
                         </div>
                         <div className="ing-detail-item">
@@ -598,7 +596,7 @@ function Ingestion() {
             </Card>
 
             {/* â”€â”€â”€ Completed / Next Action â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
-            {overallStatus === "completed" && (
+            {overallStatus === "fully_ready" && (
                 <Card className="ing-completed-card cs-card--green">
                     <div className="ing-completed-inner">
                         <div className="icon-accent icon-accent--green" style={{ width: "48px", height: "48px", borderRadius: "16px" }}>
@@ -607,7 +605,7 @@ function Ingestion() {
                         <div className="ing-completed-text">
                             <span className="ing-completed-title">Repository analysis completed</span>
                             <span className="ing-completed-sub">
-                                All pipeline stages finished successfully. The codebase knowledge graph is ready for exploration.
+                                Graph ingestion and semantic indexing both finished successfully.
                             </span>
                         </div>
                         <div className="ing-completed-actions">
@@ -631,7 +629,7 @@ function Ingestion() {
             )}
 
             {/* â”€â”€â”€ Pending â€” navigate to repo â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ */}
-            {overallStatus === "pending" && (
+            {overallStatus === "cloning" && (
                 <Card className="ing-pending-card cs-card--amber">
                     <div className="ing-pending-inner">
                         <Clock size={22} className="ing-pending-icon" style={{ color: "#fcd34d" }} />

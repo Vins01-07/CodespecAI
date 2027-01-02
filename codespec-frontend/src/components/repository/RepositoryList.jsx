@@ -3,18 +3,16 @@ import {
     Search,
     FolderGit2,
     Plus,
-    Filter,
-    Layers,
     CheckCircle2,
     Loader2,
     AlertTriangle,
-    Clock,
 } from "lucide-react";
 import RepositoryCard from "./RepositoryCard";
 import Loading from "../common/Loading";
 import EmptyState from "../common/EmptyState";
 import Button from "../common/Button";
 import useRepositoryStore from "../../store/repositoryStore";
+import { resolveRepositoryPipeline } from "../../store/repositoryPipeline";
 
 function RepositoryList({ onOpenAddModal }) {
     const { repositories, activeRepository, setActiveRepository, isLoading } =
@@ -28,18 +26,21 @@ function RepositoryList({ onOpenAddModal }) {
         { id: "all", label: "All Repositories", count: repositories.length },
         {
             id: "ready",
-            label: "Healthy",
+            label: "Fully ready",
             count: repositories.filter(
-                (r) => (r.status || "").toLowerCase() === "ready" || (r.status || "").toLowerCase() === "analyzed"
+                (r) => resolveRepositoryPipeline(r.pipeline).key === "fully_ready"
             ).length,
             icon: CheckCircle2,
             iconColor: "#10B981",
         },
         {
             id: "processing",
-            label: "Indexing",
+            label: "In progress",
             count: repositories.filter(
-                (r) => (r.status || "").toLowerCase() === "processing" || (r.status || "").toLowerCase() === "indexing"
+                (r) =>
+                    ["cloning", "graph_ingestion", "graph_ready", "semantic_indexing"].includes(
+                        resolveRepositoryPipeline(r.pipeline).key
+                    )
             ).length,
             icon: Loader2,
             iconColor: "#F59E0B",
@@ -48,7 +49,7 @@ function RepositoryList({ onOpenAddModal }) {
             id: "failed",
             label: "Failed",
             count: repositories.filter(
-                (r) => (r.status || "").toLowerCase() === "failed" || (r.status || "").toLowerCase() === "error"
+                (r) => resolveRepositoryPipeline(r.pipeline).key === "failed"
             ).length,
             icon: AlertTriangle,
             iconColor: "#FF3548",
@@ -67,11 +68,15 @@ function RepositoryList({ onOpenAddModal }) {
 
             if (!matchesSearch) return false;
 
-            const normalizedStatus = (repo.status || "").toLowerCase();
+            const pipelineStatus = resolveRepositoryPipeline(repo.pipeline).key;
             if (statusFilter === "all") return true;
-            if (statusFilter === "ready") return normalizedStatus === "ready" || normalizedStatus === "analyzed";
-            if (statusFilter === "processing") return normalizedStatus === "processing" || normalizedStatus === "indexing";
-            if (statusFilter === "failed") return normalizedStatus === "failed" || normalizedStatus === "error";
+            if (statusFilter === "ready") return pipelineStatus === "fully_ready";
+            if (statusFilter === "processing") {
+                return ["cloning", "graph_ingestion", "graph_ready", "semantic_indexing"].includes(
+                    pipelineStatus
+                );
+            }
+            if (statusFilter === "failed") return pipelineStatus === "failed";
 
             return true;
         });
