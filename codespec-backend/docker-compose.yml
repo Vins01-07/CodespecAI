@@ -199,7 +199,7 @@ services:
       EMBEDDING_CACHE_DIR: /models
       TEI_ENDPOINT: http://tei:80
       EMBEDDING_PROVIDER: tei
-      TEI_TIMEOUT_SECONDS: "60.0"
+      TEI_TIMEOUT_SECONDS: "120.0"
     volumes:
       - ./backend/app:/app/app
       - repo_workspace:/app/workspace/repos
